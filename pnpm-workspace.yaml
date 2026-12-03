@@ -1,0 +1,8 @@
+packages:
+  - apps/*
+  - services/api
+  - packages/*
+onlyBuiltDependencies:
+  - esbuild
+  - sharp
+  - unrs-resolver

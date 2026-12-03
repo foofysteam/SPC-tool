@@ -1,0 +1,6 @@
+[project]
+name = "spc-compute"
+version = "0.0.0"
+description = "SpaceCrafter compute workers (placeholder)"
+requires-python = ">=3.11"
+dependencies = []

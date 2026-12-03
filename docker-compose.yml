@@ -1,0 +1,19 @@
+# Optional: real Postgres for local development.
+# Without Docker the API falls back to an embedded Postgres (PGlite) in services/api/.data.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: spc
+      POSTGRES_PASSWORD: spc
+      POSTGRES_DB: spc
+    ports:
+      - '5432:5432'
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U spc']
+      interval: 5s
+      retries: 10
+volumes:
+  pgdata:
