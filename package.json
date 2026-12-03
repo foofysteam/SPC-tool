@@ -1,0 +1,30 @@
+{
+  "name": "spc-tool",
+  "private": true,
+  "version": "0.1.0",
+  "description": "SpaceCrafter image studio monorepo",
+  "packageManager": "pnpm@10.33.4",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev:api": "pnpm --filter @spc/api dev",
+    "dev:admin": "pnpm --filter @spc/admin dev",
+    "dev:desktop": "pnpm --filter @spc/desktop dev",
+    "build": "pnpm -r build",
+    "lint": "eslint . && prettier --check .",
+    "format": "prettier --write .",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "check": "pnpm lint && pnpm typecheck && pnpm test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "eslint": "^9.39.0",
+    "eslint-plugin-react-hooks": "^5.2.0",
+    "globals": "^16.0.0",
+    "prettier": "^3.6.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.40.0"
+  }
+}

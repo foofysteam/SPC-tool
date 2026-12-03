@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  js:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: spc
+          POSTGRES_PASSWORD: spc
+          POSTGRES_DB: spc
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U spc" --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      - name: Verify the API migrates and boots against real Postgres
+        working-directory: services/api
+        env:
+          DATABASE_URL: postgres://spc:spc@localhost:5432/spc
+          NODE_ENV: test
+        run: pnpm exec tsx scripts/db-smoke.ts
+
+  tauri-check:
+    # Compiles the Rust shell (keychain commands). Needs the Linux WebKit toolchain.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libdbus-1-dev pkg-config
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @spc/desktop build
+      - run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
