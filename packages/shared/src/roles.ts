@@ -13,6 +13,8 @@ export type Permission =
   | 'projects:create'
   | 'projects:read-all'
   | 'projects:read-assigned'
+  | 'cad:read'
+  | 'cad:write'
   | 'models:status'
   | 'audit:read';
 
@@ -23,11 +25,19 @@ const PERMISSIONS: Record<Role, readonly Permission[]> = {
     'projects:create',
     'projects:read-all',
     'projects:read-assigned',
+    'cad:read',
+    'cad:write',
     'models:status',
     'audit:read',
   ],
-  designer: ['projects:read-all', 'projects:read-assigned', 'models:status'],
-  client: ['projects:read-assigned'],
+  designer: [
+    'projects:read-all',
+    'projects:read-assigned',
+    'cad:read',
+    'cad:write',
+    'models:status',
+  ],
+  client: ['projects:read-assigned', 'cad:read'],
 };
 
 export function hasPermission(role: Role, permission: Permission): boolean {

@@ -1,3 +1,4 @@
+import type { CadMetadata, CadOp } from '@spc/shared';
 import { relations } from 'drizzle-orm';
 import {
   boolean,
@@ -88,3 +89,68 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   org: one(organizations, { fields: [users.orgId], references: [organizations.id] }),
   sessions: many(sessions),
 }));
+
+export const cadSessions = pgTable('cad_sessions', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  projectId: uuid('project_id')
+    .notNull()
+    .references(() => projects.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  sourceFilename: text('source_filename').notNull(),
+  sourceSha256: text('source_sha256').notNull(),
+  sourceStepKey: text('source_step_key').notNull(),
+  currentStepKey: text('current_step_key').notNull(),
+  currentGlbKey: text('current_glb_key').notNull(),
+  ops: jsonb('ops').$type<CadOp[]>().notNull(),
+  metadata: jsonb('metadata').$type<CadMetadata>().notNull(),
+  createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const cadExports = pgTable('cad_exports', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  sessionId: uuid('session_id')
+    .notNull()
+    .references(() => cadSessions.id, { onDelete: 'cascade' }),
+  projectId: uuid('project_id')
+    .notNull()
+    .references(() => projects.id, { onDelete: 'cascade' }),
+  format: text('format', { enum: ['dxf', 'pdf', 'svg'] }).notNull(),
+  filename: text('filename').notNull(),
+  projection: text('projection', { enum: ['third_angle', 'first_angle'] }).notNull(),
+  sheetSize: text('sheet_size', { enum: ['A3', 'A2', 'A1', 'ANSI_C', 'ANSI_D'] }).notNull(),
+  purpose: text('purpose', { enum: ['permit', 'fabrication'] }).notNull(),
+  fileKey: text('file_key').notNull(),
+  createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const renderJobs = pgTable('render_jobs', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  sessionId: uuid('session_id')
+    .notNull()
+    .references(() => cadSessions.id, { onDelete: 'cascade' }),
+  projectId: uuid('project_id')
+    .notNull()
+    .references(() => projects.id, { onDelete: 'cascade' }),
+  computeJobId: text('compute_job_id').notNull(),
+  preset: text('preset').notNull(),
+  width: integer('width').notNull(),
+  height: integer('height').notNull(),
+  samples: integer('samples').notNull(),
+  status: text('status', {
+    enum: ['queued', 'running', 'completed', 'failed', 'cancelled'],
+  })
+    .notNull()
+    .default('queued'),
+  progressPct: integer('progress_pct').notNull().default(0),
+  stage: text('stage').notNull().default('queued'),
+  cacheHit: boolean('cache_hit').notNull().default(false),
+  error: text('error'),
+  imageKey: text('image_key'),
+  createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  startedAt: timestamp('started_at', { withTimezone: true }),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+});

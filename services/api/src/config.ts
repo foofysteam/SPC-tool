@@ -8,6 +8,8 @@ export interface Config {
   host: string;
   databaseUrl: string | null;
   dataDir: string;
+  storageDir: string;
+  computeUrl: string;
   jwtSecret: string;
   corsOrigins: string[];
   accessTokenTtlSeconds: number;
@@ -33,6 +35,8 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): Config {
     host: source.HOST ?? '127.0.0.1',
     databaseUrl: source.DATABASE_URL?.trim() || null,
     dataDir: source.DATA_DIR ?? '.data/pglite',
+    storageDir: source.STORAGE_DIR ?? '.data/storage',
+    computeUrl: (source.COMPUTE_URL?.trim() || 'http://127.0.0.1:4100').replace(/\/+$/, ''),
     jwtSecret,
     corsOrigins: (source.CORS_ORIGINS ?? DEFAULT_CORS_ORIGINS)
       .split(',')

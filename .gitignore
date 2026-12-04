@@ -10,3 +10,8 @@ target/
 !.env.example
 .DS_Store
 apps/desktop/src-tauri/gen/
+services/compute/.venv/
+services/compute/.data/
+**/__pycache__/
+**/.pytest_cache/
+*.pyc

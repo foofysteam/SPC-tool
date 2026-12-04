@@ -1,4 +1,16 @@
-import type { ApiErrorBody, ProjectDto, TokenPair } from '@spc/shared';
+import type {
+  ApiErrorBody,
+  CadExportDto,
+  CadOp,
+  CadSessionDto,
+  MaterialProfileDto,
+  ProjectDto,
+  RenderJobDto,
+  RenderJobRequest,
+  SampleStepDto,
+  SheetExportRequest,
+  TokenPair,
+} from '@spc/shared';
 import { API_URL } from './config';
 import { getDeviceId, getDeviceName } from './device';
 
@@ -50,6 +62,26 @@ async function request<T>(
   return json as T;
 }
 
+async function requestBinary(path: string, token: string): Promise<ArrayBuffer> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+  } catch {
+    throw new NetworkError();
+  }
+  if (!res.ok) {
+    const json = (await res.json().catch(() => null)) as ApiErrorBody | null;
+    throw new ApiRequestError(
+      res.status,
+      json?.error?.code ?? 'error',
+      json?.error?.message ?? res.statusText,
+    );
+  }
+  return res.arrayBuffer();
+}
+
 export const authApi = {
   login: (email: string, password: string) =>
     request<TokenPair>('POST', '/v1/auth/login', {
@@ -70,4 +102,86 @@ export const authApi = {
 
 export const projectsApi = {
   list: (token: string) => request<{ projects: ProjectDto[] }>('GET', '/v1/projects', { token }),
+};
+
+export const cadApi = {
+  getMaterials: (token: string) =>
+    request<{ materials: MaterialProfileDto[] }>('GET', '/v1/cad/materials', { token }),
+  getSamples: (token: string) =>
+    request<{ samples: SampleStepDto[] }>('GET', '/v1/cad/samples', { token }),
+  listSessions: (token: string, projectId: string) =>
+    request<{ sessions: CadSessionDto[] }>('GET', `/v1/projects/${projectId}/cad/sessions`, {
+      token,
+    }),
+  createSampleSession: (
+    token: string,
+    projectId: string,
+    body: { sampleId: string; name?: string },
+  ) =>
+    request<{ session: CadSessionDto }>('POST', `/v1/projects/${projectId}/cad/sessions/sample`, {
+      token,
+      body,
+    }),
+  uploadStepSession: (
+    token: string,
+    projectId: string,
+    body: { name: string; filename: string; stepBase64: string },
+  ) =>
+    request<{ session: CadSessionDto }>('POST', `/v1/projects/${projectId}/cad/sessions`, {
+      token,
+      body,
+    }),
+  applyOps: (token: string, projectId: string, sessionId: string, ops: CadOp[]) =>
+    request<{ session: CadSessionDto }>(
+      'POST',
+      `/v1/projects/${projectId}/cad/sessions/${sessionId}/ops`,
+      { token, body: { ops } },
+    ),
+  listSheets: (token: string, projectId: string, sessionId: string) =>
+    request<{ exports: CadExportDto[] }>(
+      'GET',
+      `/v1/projects/${projectId}/cad/sessions/${sessionId}/sheets`,
+      { token },
+    ),
+  exportSheet: (
+    token: string,
+    projectId: string,
+    sessionId: string,
+    body: Partial<SheetExportRequest>,
+  ) =>
+    request<{ export: CadExportDto; meta: Record<string, unknown> }>(
+      'POST',
+      `/v1/projects/${projectId}/cad/sessions/${sessionId}/sheets`,
+      { token, body },
+    ),
+  listRenders: (token: string, projectId: string, sessionId: string) =>
+    request<{ renders: RenderJobDto[] }>(
+      'GET',
+      `/v1/projects/${projectId}/cad/sessions/${sessionId}/renders`,
+      { token },
+    ),
+  submitRender: (
+    token: string,
+    projectId: string,
+    sessionId: string,
+    body: Partial<RenderJobRequest>,
+  ) =>
+    request<{ render: RenderJobDto }>(
+      'POST',
+      `/v1/projects/${projectId}/cad/sessions/${sessionId}/renders`,
+      { token, body },
+    ),
+  getRenderJob: (token: string, projectId: string, sessionId: string, jobId: string) =>
+    request<{ render: RenderJobDto }>(
+      'GET',
+      `/v1/projects/${projectId}/cad/sessions/${sessionId}/renders/${jobId}`,
+      { token },
+    ),
+  cancelRenderJob: (token: string, projectId: string, sessionId: string, jobId: string) =>
+    request<{ render: RenderJobDto }>(
+      'POST',
+      `/v1/projects/${projectId}/cad/sessions/${sessionId}/renders/${jobId}/cancel`,
+      { token },
+    ),
+  fetchBinary: requestBinary,
 };

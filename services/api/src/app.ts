@@ -3,13 +3,16 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import { ZodError, type ZodType } from 'zod';
 import { hasPermission, type Permission } from '@spc/shared';
 import { AuthService, type AuthContext } from './auth-service';
+import { HttpComputeClient, type ComputeClient } from './compute-client';
 import type { Config } from './config';
 import type { Db } from './db';
 import { AppError, badRequest, forbidden, unauthorized } from './errors';
 import { createDefaultProviders, ModelRouter } from './model-router';
 import { registerAdminRoutes } from './routes/admin';
 import { registerAuthRoutes } from './routes/auth';
+import { registerCadRoutes } from './routes/cad';
 import { registerProjectRoutes } from './routes/projects';
+import { LocalArtifactStorage, MemoryArtifactStorage, type ArtifactStorage } from './storage';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -21,6 +24,8 @@ export interface AppDeps {
   db: Db;
   config: Config;
   modelRouter?: ModelRouter;
+  computeClient?: ComputeClient;
+  storage?: ArtifactStorage;
 }
 
 export interface AppContext {
@@ -28,6 +33,8 @@ export interface AppContext {
   config: Config;
   auth: AuthService;
   modelRouter: ModelRouter;
+  compute: ComputeClient;
+  storage: ArtifactStorage;
   /** Requires a valid session. Blocks accounts that still must change their password. */
   requireAuth: (opts?: { allowPasswordChange?: boolean }) => (req: FastifyRequest) => Promise<void>;
   requirePermission: (permission: Permission) => (req: FastifyRequest) => Promise<void>;
@@ -36,9 +43,15 @@ export interface AppContext {
 
 export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   const { db, config } = deps;
-  const app = Fastify({ logger: config.env === 'development', bodyLimit: 256 * 1024 });
+  const app = Fastify({ logger: config.env === 'development', bodyLimit: 64 * 1024 * 1024 });
   const auth = new AuthService(db, config);
   const modelRouter = deps.modelRouter ?? new ModelRouter(createDefaultProviders(config.modelKeys));
+  const compute = deps.computeClient ?? new HttpComputeClient(config.computeUrl);
+  const storage =
+    deps.storage ??
+    (config.env === 'test'
+      ? new MemoryArtifactStorage()
+      : new LocalArtifactStorage(config.storageDir));
 
   await app.register(cors, { origin: config.corsOrigins, credentials: false });
   app.decorateRequest('auth', undefined);
@@ -100,7 +113,17 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     return result.data;
   };
 
-  const ctx: AppContext = { db, config, auth, modelRouter, requireAuth, requirePermission, parse };
+  const ctx: AppContext = {
+    db,
+    config,
+    auth,
+    modelRouter,
+    compute,
+    storage,
+    requireAuth,
+    requirePermission,
+    parse,
+  };
 
   app.get('/health', async () => ({ ok: true }));
   await app.register(
@@ -108,6 +131,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       registerAuthRoutes(v1, ctx);
       registerProjectRoutes(v1, ctx);
       registerAdminRoutes(v1, ctx);
+      registerCadRoutes(v1, ctx);
     },
     { prefix: '/v1' },
   );

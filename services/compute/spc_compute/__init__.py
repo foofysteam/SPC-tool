@@ -1,0 +1,1 @@
+"""SpaceCrafter Compute Worker package."""

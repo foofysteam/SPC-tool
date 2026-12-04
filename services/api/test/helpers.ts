@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import type { PublicUser, TokenPair } from '@spc/shared';
 import { buildApp } from '../src/app';
+import type { ComputeClient } from '../src/compute-client';
 import { ensureBootstrapAdmin } from '../src/bootstrap';
 import { loadConfig, type Config } from '../src/config';
 import { createDb, type DbHandle } from '../src/db';
@@ -34,11 +35,18 @@ export interface TestEnv {
   }) => Promise<{ user: PublicUser; password: string; tokens: TokenPair }>;
 }
 
-export async function createTestEnv(overrides: Record<string, string> = {}): Promise<TestEnv> {
+export async function createTestEnv(
+  overrides: Record<string, string> = {},
+  depsOverrides: { computeClient?: ComputeClient } = {},
+): Promise<TestEnv> {
   const config = loadConfig({ NODE_ENV: 'test', ...overrides } as NodeJS.ProcessEnv);
   const handle = await createDb();
   await ensureBootstrapAdmin(handle.db, ADMIN_EMAIL, ADMIN_PASSWORD);
-  const app = await buildApp({ db: handle.db, config });
+  const app = await buildApp({
+    db: handle.db,
+    config,
+    computeClient: depsOverrides.computeClient,
+  });
   await app.ready();
 
   const api: TestEnv['api'] = async (token, method, url, body) => {
