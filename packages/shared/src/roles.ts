@@ -14,7 +14,13 @@ export type Permission =
   | 'projects:read-all'
   | 'projects:read-assigned'
   | 'models:status'
-  | 'audit:read';
+  | 'audit:read'
+  | 'kb:read'
+  | 'kb:manage'
+  | 'assets:read'
+  | 'assets:write'
+  | 'concepts:generate'
+  | 'dfm:validate';
 
 const PERMISSIONS: Record<Role, readonly Permission[]> = {
   admin: [
@@ -25,9 +31,31 @@ const PERMISSIONS: Record<Role, readonly Permission[]> = {
     'projects:read-assigned',
     'models:status',
     'audit:read',
+    'kb:read',
+    'kb:manage',
+    'assets:read',
+    'assets:write',
+    'concepts:generate',
+    'dfm:validate',
   ],
-  designer: ['projects:read-all', 'projects:read-assigned', 'models:status'],
-  client: ['projects:read-assigned'],
+  designer: [
+    'projects:read-all',
+    'projects:read-assigned',
+    'models:status',
+    'kb:read',
+    'assets:read',
+    'assets:write',
+    'concepts:generate',
+    'dfm:validate',
+  ],
+  client: [
+    'projects:read-assigned',
+    'kb:read',
+    'assets:read',
+    'assets:write',
+    'concepts:generate',
+    'dfm:validate',
+  ],
 };
 
 export function hasPermission(role: Role, permission: Permission): boolean {

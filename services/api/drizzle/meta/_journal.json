@@ -8,6 +8,13 @@
       "when": 1796301184644,
       "tag": "0000_broad_skin",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796357754098,
+      "tag": "0001_hard_madame_masque",
+      "breakpoints": true
     }
   ]
 }

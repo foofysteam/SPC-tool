@@ -1,12 +1,28 @@
-# services/compute (placeholder)
+# services/compute
 
-Python compute workers land here in later phases (see the plan, sections 3 and 6):
+Python compute workers for SpaceCrafter Image Studio.
 
-- `pdf-ingest`: PyMuPDF page thumbnails, text/swatch/vector extraction
-- `cad-ops`: CadQuery/OCP STEP ingest, replayable `ops[]`, GLB + STEP export
-- `cycles-render`: headless Blender Cycles studio renders
-- `ai-gen`: image-model calls behind the model router
+## Implemented Workers
 
-Nothing is implemented yet and nothing in the workspace depends on this folder.
-Workers will consume jobs from Redis/BullMQ queues owned by `services/api` and run on Modal
-(or equivalent) rather than inside this repo's dev stack.
+- `pdf-ingest` (`spc_compute.pdf_ingest`): Uses **PyMuPDF (`pymupdf`)** to render page thumbnails, extract embedded fonts, vector/text hex color swatches, text content, and embedded raster images from brand books and elevation PDFs.
+
+## Running Locally
+
+```bash
+pip install -e ".[dev]"
+pytest
+```
+
+### CLI mode (used automatically by `services/api` when `COMPUTE_WORKER_URL` is unset)
+
+```bash
+python3 -m spc_compute.cli pdf-ingest --input brandbook.pdf --pages 1,2
+```
+
+### HTTP Worker mode (for remote / container / Modal deployment)
+
+```bash
+python3 -m spc_compute.server --host 127.0.0.1 --port 8100
+```
+
+Point `services/api` to it via `COMPUTE_WORKER_URL=http://127.0.0.1:8100`.

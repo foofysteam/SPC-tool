@@ -1,6 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "spc-compute"
-version = "0.0.0"
-description = "SpaceCrafter compute workers (placeholder)"
+version = "0.2.0"
+description = "SpaceCrafter Python compute workers (PDF brand-book ingestion)"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+  "pymupdf>=1.24.0",
+  "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["spc_compute*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

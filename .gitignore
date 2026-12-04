@@ -10,3 +10,7 @@ target/
 !.env.example
 .DS_Store
 apps/desktop/src-tauri/gen/
+.pytest_cache/
+__pycache__/
+*.egg-info/
+.venv/
