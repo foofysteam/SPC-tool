@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ConceptDimensionSource } from './calibration';
 import {
   SHOP_PROCESSES,
   type KbArchetype,
@@ -66,6 +67,15 @@ export interface DfmReport {
   status: 'pass' | 'pass_with_warnings' | 'fail';
   violations: DfmViolation[];
   compiledConstraintsSummary: string;
+  provenance?: {
+    kbVersion: number;
+    scope: 'submitted_inputs_only';
+    dimensionsMm: DfmCheckInput['dimensionsMm'];
+    dimensionSource: ConceptDimensionSource;
+    usesPlaceholderSpecs: boolean;
+    notChecked: string[];
+    notice: string;
+  };
   remediation?: {
     provider?: string;
     model?: string;
@@ -147,6 +157,20 @@ export function validateManufacturability(catalog: KbCatalogData, input: DfmChec
       limitValue: 'Known KB finish',
       placeholderSpec: false,
       suggestedFix: 'Select a valid finish from the Knowledge Base.',
+    });
+  }
+
+  if (input.ledModuleId && !led) {
+    violations.push({
+      severity: 'error',
+      code: 'UNKNOWN_LED_MODULE',
+      process: 'general_fab',
+      title: 'Unknown LED module',
+      message: `LED module "${input.ledModuleId}" is not in the shop Knowledge Base; illumination checks were not run.`,
+      actualValue: input.ledModuleId,
+      limitValue: 'Known KB LED module',
+      placeholderSpec: false,
+      suggestedFix: 'Choose a listed LED module or explicitly select non-illuminated.',
     });
   }
 
@@ -669,7 +693,11 @@ export function validateManufacturability(catalog: KbCatalogData, input: DfmChec
     `${width}×${height}×${depth} mm (${input.environment})`,
     material ? `${input.thicknessMm} mm ${material.name}` : input.materialId,
     finish ? finish.name : input.finishId,
-    led ? `${led.kelvin}K ${led.ipRating} LED` : 'Non-illuminated',
+    led
+      ? `${led.kelvin}K ${led.ipRating} LED`
+      : input.ledModuleId
+        ? `Unknown LED module: ${input.ledModuleId}`
+        : 'Non-illuminated',
     `Processes: ${input.processIds.join(', ')}`,
   ];
 
@@ -728,7 +756,7 @@ export function compileDeterministicGroundedPrompt(ctx: PromptCompilationContext
     parts.push(`Brand guidelines: ${ctx.brandNotes}`);
   }
   if (ctx.calibrationSummary) {
-    parts.push(`True-scale site reference: ${ctx.calibrationSummary}.`);
+    parts.push(`Estimated site reference (not a survey): ${ctx.calibrationSummary}.`);
   }
   if (ctx.dfmSummary) {
     parts.push(`Shop-floor constraints: ${ctx.dfmSummary}.`);

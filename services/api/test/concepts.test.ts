@@ -1,11 +1,13 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AnthropicProvider,
   GeminiProvider,
   ModelRouter,
   OpenAiProvider,
 } from '../src/model-router';
+import { LocalPrivateStorageDriver } from '../src/storage/local-storage';
 import { createTestEnv, type TestEnv } from './helpers';
+import { pngFixture } from './reference-fixtures';
 
 let env: TestEnv | null = null;
 
@@ -42,7 +44,7 @@ describe('Concept Generation & Grounded Model Routing', () => {
         materialId: 'ss-304',
         thicknessMm: 1.5,
         finishId: 'brushed-metal',
-        ledModuleId: 'led-3000k',
+        ledModuleId: 'led-3000k-ip65',
       },
     );
 
@@ -86,7 +88,7 @@ describe('Concept Generation & Grounded Model Routing', () => {
                       {
                         inlineData: {
                           mimeType: 'image/png',
-                          data: Buffer.from('mock-generated-png').toString('base64'),
+                          data: pngFixture().toString('base64'),
                         },
                       },
                     ],
@@ -127,7 +129,7 @@ describe('Concept Generation & Grounded Model Routing', () => {
         kind: 'site_photo',
         filename: 'facade.png',
         mimeType: 'image/png',
-        dataBase64: Buffer.from('facade').toString('base64'),
+        dataBase64: pngFixture().toString('base64'),
       },
     );
     const logo = await env.api(
@@ -138,7 +140,7 @@ describe('Concept Generation & Grounded Model Routing', () => {
         kind: 'brand_logo',
         filename: 'logo.png',
         mimeType: 'image/png',
-        dataBase64: Buffer.from('logo').toString('base64'),
+        dataBase64: pngFixture().toString('base64'),
       },
     );
     const otherProjAsset = await env.api(
@@ -149,7 +151,7 @@ describe('Concept Generation & Grounded Model Routing', () => {
         kind: 'site_photo',
         filename: 'other.png',
         mimeType: 'image/png',
-        dataBase64: Buffer.from('other').toString('base64'),
+        dataBase64: pngFixture().toString('base64'),
       },
     );
 
@@ -201,6 +203,133 @@ describe('Concept Generation & Grounded Model Routing', () => {
       url: new URL(gen.json.concept.imageUrl).pathname,
     });
     expect(imgResp.statusCode).toBe(200);
-    expect(imgResp.body).toBe('mock-generated-png');
+    expect(imgResp.rawPayload).toEqual(pngFixture());
+  });
+
+  it('compiles locally using submitted dimensions and requires explicit, current photo provenance', async () => {
+    const fetchFn = vi.fn(
+      async () => new Response('provider should not be called', { status: 500 }),
+    );
+    const router = new ModelRouter([new AnthropicProvider('configured', { fetchFn })]);
+    const storage = new LocalPrivateStorageDriver(
+      ':memory:',
+      'reference-test',
+      'http://127.0.0.1:4000',
+    );
+    const readObject = vi.spyOn(storage, 'getObject');
+    env = await createTestEnv({}, { modelRouter: router, storage });
+    const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
+      name: 'Measured',
+      kind: 'client',
+    });
+    const project = await env.api(env.adminToken, 'POST', '/v1/admin/projects', {
+      name: 'Examined',
+      orgId: org.json.org.id,
+    });
+    const path = `/v1/projects/${project.json.project.id}`;
+    const photo = await env.api(env.adminToken, 'POST', `${path}/assets`, {
+      kind: 'site_photo',
+      filename: 'photo.png',
+      mimeType: 'image/png',
+      dataBase64: pngFixture(200, 100).toString('base64'),
+    });
+    const calibrated = await env.api(
+      env.adminToken,
+      'POST',
+      `${path}/assets/${photo.json.asset.id}/calibrate`,
+      {
+        pointA: { x: 0.1, y: 0.5 },
+        pointB: { x: 0.6, y: 0.5 },
+        knownLengthMm: 2000,
+        imageWidthPx: 200,
+        imageHeightPx: 100,
+        targetRegion: { x: 0.1, y: 0.1, width: 0.5, height: 0.25 },
+        generateArtifacts: false,
+      },
+    );
+    expect(calibrated.status).toBe(200);
+    readObject.mockClear();
+    const input = {
+      prompt: 'Lobby sign',
+      archetypeId: 'halo_channel_letter',
+      environment: 'indoor',
+      dimensionsMm: { width: 1500, height: 420, depth: 51 },
+      materialId: 'ss-304',
+      thicknessMm: 1.5,
+      finishId: 'brushed-metal',
+      compileOnly: true,
+      sitePhotoAssetId: photo.json.asset.id,
+    };
+    const compile = (data: object) =>
+      env!.api(env!.adminToken, 'POST', `${path}/concepts/generate`, data);
+    const manual = await compile(input);
+    expect(manual.status).toBe(201);
+    expect(manual.json.concept).toMatchObject({
+      status: 'compiled_only',
+      promptCompiler: 'deterministic-kb',
+      compiledPrompt: expect.stringContaining('1500×420×51 mm'),
+      referenceSummary: { dimensionsMm: input.dimensionsMm, dimensionSource: { kind: 'manual' } },
+      dfmReport: {
+        compiledConstraintsSummary: expect.stringContaining('1500×420×51 mm'),
+        provenance: {
+          kbVersion: manual.json.concept.kbVersion,
+          scope: 'submitted_inputs_only',
+          dimensionsMm: input.dimensionsMm,
+          dimensionSource: { kind: 'manual' },
+          notChecked: expect.arrayContaining(['site_fit', 'geometry_and_attachment']),
+        },
+      },
+    });
+    expect(manual.json.concept.compiledPrompt).not.toContain('True-scale');
+    expect(manual.json.concept.dfmReport.provenance.usesPlaceholderSpecs).toBe(true);
+
+    const dimensionSource = {
+      kind: 'photo_calibration',
+      calibratedAt: calibrated.json.calibration.calibratedAt,
+    };
+    const result = await compile({
+      ...input,
+      dimensionSource,
+      dimensionsMm: { width: 2000, height: 500, depth: 51 },
+    });
+    expect(result.status).toBe(201);
+    expect(result.json.concept).toMatchObject({
+      referenceSummary: {
+        dimensionsMm: { width: 2000, height: 500, depth: 51 },
+        dimensionSource,
+      },
+      dfmReport: { provenance: { dimensionSource } },
+    });
+
+    for (const bad of [
+      { ...input, dimensionSource },
+      {
+        ...input,
+        dimensionsMm: { width: 2000, height: 500, depth: 51 },
+        dimensionSource: { ...dimensionSource, calibratedAt: '2021-01-01T00:00:00.000Z' },
+      },
+    ]) {
+      const rejected = await compile(bad);
+      expect(rejected.status).toBe(400);
+      expect(rejected.json.error.code).toBe('invalid_dimension_source');
+    }
+
+    const wrongKind = await compile({
+      ...input,
+      sitePhotoAssetId: null,
+      brandLogoAssetIds: [photo.json.asset.id],
+    });
+    expect(wrongKind.status).toBe(400);
+    expect(wrongKind.json.error.code).toBe('invalid_reference_asset');
+
+    const unknownLed = await compile({ ...input, ledModuleId: 'unknown-led' });
+    expect(unknownLed.status).toBe(201);
+    expect(unknownLed.json.concept.dfmReport).toMatchObject({
+      status: 'fail',
+      compiledConstraintsSummary: expect.stringContaining('unknown-led'),
+      violations: expect.arrayContaining([expect.objectContaining({ code: 'UNKNOWN_LED_MODULE' })]),
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(readObject).not.toHaveBeenCalled();
   });
 });

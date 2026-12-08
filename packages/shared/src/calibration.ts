@@ -35,6 +35,15 @@ export const scaleCalibrationInputSchema = z
   );
 export type ScaleCalibrationInput = z.infer<typeof scaleCalibrationInputSchema>;
 
+export const conceptDimensionSourceSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('manual') }),
+  z.object({
+    kind: z.literal('photo_calibration'),
+    calibratedAt: z.iso.datetime(),
+  }),
+]);
+export type ConceptDimensionSource = z.infer<typeof conceptDimensionSourceSchema>;
+
 export interface ScaleCalibrationResult {
   pointA: NormalizedPoint;
   pointB: NormalizedPoint;
@@ -122,8 +131,7 @@ export interface TrueScaleArtifactOptions {
 }
 
 /**
- * Generates a 1:1 true-scale millimeter SVG elevation blueprint (`1 user unit = 1 mm`).
- * Ready for import into Illustrator, CorelDRAW, CNC CAM, or permit review sheets.
+ * Generates a 1:1 millimeter SVG review drawing of a photo estimate (`1 user unit = 1 mm`).
  */
 export function generateTrueScaleSvg(opts: TrueScaleArtifactOptions): string {
   const { calibration, projectName } = opts;
@@ -157,7 +165,7 @@ export function generateTrueScaleSvg(opts: TrueScaleArtifactOptions): string {
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${totalW}mm" height="${totalH}mm" viewBox="0 0 ${totalW} ${totalH}">
-  <title>${escapeXml(projectName)} — 1:1 True-Scale Elevation (mm)</title>
+  <title>${escapeXml(projectName)} — 1:1 Photo Estimate (mm)</title>
   <rect x="0" y="0" width="${totalW}" height="${totalH}" fill="#ffffff" stroke="#1e293b" stroke-width="2" />
   <g id="WALL_ENVELOPE">
     <rect x="${margin}" y="${margin}" width="${wallW}" height="${wallH}" fill="#f8fafc" stroke="#94a3b8" stroke-width="2" stroke-dasharray="18 10" />
@@ -183,17 +191,17 @@ export function generateTrueScaleSvg(opts: TrueScaleArtifactOptions): string {
   </g>
   <g id="TITLE_BLOCK">
     <rect x="${margin}" y="${round2(margin + wallH + 24)}" width="${wallW}" height="${titleBlockH - 44}" fill="#f1f5f9" stroke="#0f172a" stroke-width="2" />
-    <text x="${margin + 20}" y="${round2(margin + wallH + 68)}" font-family="sans-serif" font-size="28" font-weight="bold" fill="#0f172a">SpaceCrafter Studio — 1:1 True-Scale Fabrication Sheet (Units: mm)</text>
+    <text x="${margin + 20}" y="${round2(margin + wallH + 68)}" font-family="sans-serif" font-size="28" font-weight="bold" fill="#0f172a">SpaceCrafter Studio — 1:1 Photo Estimate (mm) · Not for fabrication</text>
     <text x="${margin + 20}" y="${round2(margin + wallH + 108)}" font-family="sans-serif" font-size="24" fill="#334155">Project: ${escapeXml(projectName)} | Material: ${escapeXml(opts.materialLabel ?? 'TBD')} | Finish: ${escapeXml(opts.finishLabel ?? 'TBD')}</text>
-    <text x="${margin + 20}" y="${round2(margin + wallH + 144)}" font-family="sans-serif" font-size="22" fill="#475569">LED: ${escapeXml(opts.ledLabel ?? 'None')} | Calibrated: ${escapeXml(calibration.calibratedAt)}</text>
+    <text x="${margin + 20}" y="${round2(margin + wallH + 144)}" font-family="sans-serif" font-size="22" fill="#475569">LED: ${escapeXml(opts.ledLabel ?? 'None')} | Site and hole locations unverified | Calibrated: ${escapeXml(calibration.calibratedAt)}</text>
   </g>
 </svg>
 `;
 }
 
 /**
- * Generates a clean 1:1 true-scale ASCII DXF (`$INSUNITS = 4` mm) with closed sign envelope,
- * mounting hole circles, and calibrated reference line layers for CNC/CAD import.
+ * Generates a 1:1 millimeter ASCII DXF (`$INSUNITS = 4`) for reviewing the estimated
+ * sign envelope, illustrative hole locations and reference line, not a CNC toolpath.
  */
 export function generateTrueScaleDxf(opts: TrueScaleArtifactOptions): string {
   const { calibration } = opts;
@@ -312,7 +320,7 @@ export function generateTrueScaleDxf(opts: TrueScaleArtifactOptions): string {
     '40',
     '24',
     '1',
-    `SIGN ${art.widthMm}x${art.heightMm}x${art.depthMm}mm | REF ${calibration.knownLengthMm}mm`,
+    `PHOTO ESTIMATE - SITE AND HOLES UNVERIFIED - NOT FOR FABRICATION | SIGN ${art.widthMm}x${art.heightMm}x${art.depthMm}mm | REF ${calibration.knownLengthMm}mm`,
     '0',
     'ENDSEC',
     '0',

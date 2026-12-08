@@ -21,7 +21,7 @@ export interface SignedTokenPayload {
 export interface StorageDriver {
   readonly kind: 'local' | 's3';
   putObject(key: string, data: Buffer, contentType: string): Promise<StoredObjectMeta>;
-  getObject(key: string): Promise<Buffer | null>;
+  getObject(key: string, opts?: { maxBytes?: number }): Promise<Buffer | null>;
   headObject(key: string): Promise<StoredObjectMeta | null>;
   deleteObject(key: string): Promise<void>;
   createSignedDownloadUrl(

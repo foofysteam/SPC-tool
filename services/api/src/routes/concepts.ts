@@ -5,7 +5,10 @@ import {
   compileDeterministicGroundedPrompt,
   generateConceptRequestSchema,
   validateManufacturability,
+  type AssetKind,
   type ConceptDto,
+  type DfmReport,
+  type KbMachineLimits,
   type ModelImageInput,
   type ModelImageRole,
   type ShopProcessId,
@@ -17,6 +20,18 @@ import { assets, concepts } from '../db/schema';
 import { badRequest } from '../errors';
 import { getActiveKb } from '../kb/service';
 import { NoProviderAvailableError } from '../model-router';
+import { decodeUploadBase64, inspectRaster, MAX_UPLOAD_BYTES } from '../reference-validation';
+
+const KB_MACHINE: Record<ShopProcessId, keyof KbMachineLimits> = {
+  cnc_router: 'cncRouter',
+  laser_co2: 'laserCo2',
+  laser_fiber: 'laserFiber',
+  channel_bender: 'channelBender',
+  welding: 'welding',
+  paint_shop: 'paintShop',
+  general_fab: 'generalFab',
+};
+const CONCEPT_NOTICE = 'Illustrative concept; not to scale and not verified for fabrication.';
 
 async function toConceptDto(
   ctx: AppContext,
@@ -95,26 +110,36 @@ export function registerConceptRoutes(app: FastifyInstance, ctx: AppContext) {
         archetype?.defaultProcesses ?? ['cnc_router', 'general_fab'];
 
       // Load and verify every referenced asset belongs strictly to this project
-      const requestedIds = [
-        input.sitePhotoAssetId,
-        ...input.brandLogoAssetIds,
-        ...input.styleRefAssetIds,
-        input.brandPdfAssetId,
-      ].filter((v): v is string => Boolean(v));
+      const requested: { id: string; kind: AssetKind }[] = [
+        ...input.brandLogoAssetIds.map((id) => ({ id, kind: 'brand_logo' as const })),
+        ...input.styleRefAssetIds.map((id) => ({ id, kind: 'style_ref' as const })),
+      ];
+      if (input.sitePhotoAssetId)
+        requested.push({ id: input.sitePhotoAssetId, kind: 'site_photo' });
+      if (input.brandPdfAssetId) requested.push({ id: input.brandPdfAssetId, kind: 'brand_pdf' });
 
       const refRows =
-        requestedIds.length > 0
+        requested.length > 0
           ? await ctx.db
               .select()
               .from(assets)
-              .where(and(eq(assets.projectId, project.id), inArray(assets.id, requestedIds)))
+              .where(
+                and(
+                  eq(assets.projectId, project.id),
+                  inArray(
+                    assets.id,
+                    requested.map((r) => r.id),
+                  ),
+                ),
+              )
           : [];
 
       const byId = new Map(refRows.map((r) => [r.id, r]));
-      for (const id of requestedIds) {
-        if (!byId.has(id)) {
+      for (const { id, kind } of requested) {
+        const row = byId.get(id);
+        if (row?.status !== 'ready' || row.kind !== kind) {
           throw badRequest(
-            `Referenced asset "${id}" was not found in this project`,
+            `Referenced asset "${id}" is not a ready ${kind} in this project.`,
             'invalid_reference_asset',
           );
         }
@@ -123,28 +148,36 @@ export function registerConceptRoutes(app: FastifyInstance, ctx: AppContext) {
       const sitePhoto = input.sitePhotoAssetId ? byId.get(input.sitePhotoAssetId) : undefined;
       const brandPdf = input.brandPdfAssetId ? byId.get(input.brandPdfAssetId) : undefined;
 
-      // Apply calibrated site dimensions when available
       const cal = sitePhoto?.metadata?.calibration;
-      const effectiveDimensionsMm = cal?.targetArtifactMm
-        ? {
-            width: cal.targetArtifactMm.widthMm,
-            height: cal.targetArtifactMm.heightMm,
-            depth: input.dimensionsMm.depth,
-          }
-        : input.dimensionsMm;
+      const dimensionsMm = input.dimensionsMm;
+      const dimensionSource = input.dimensionSource ?? { kind: 'manual' as const };
+      if (dimensionSource.kind === 'photo_calibration') {
+        const target = cal?.targetArtifactMm;
+        if (
+          !target ||
+          cal.calibratedAt !== dimensionSource.calibratedAt ||
+          target.widthMm !== dimensionsMm.width ||
+          target.heightMm !== dimensionsMm.height
+        ) {
+          throw badRequest(
+            'The submitted width and height must match the current photo estimate. Reload and apply the estimate again, or use manual dimensions.',
+            'invalid_dimension_source',
+          );
+        }
+      }
 
       const calibrationSummary = cal
-        ? `Calibrated ${cal.referenceLabel} (${cal.knownLengthMm} mm = ${cal.pixelDistance} px, ${cal.pxPerMm} px/mm); wall ${cal.photoRealWidthMm}×${cal.photoRealHeightMm} mm${
-            cal.targetArtifactMm
-              ? `; target placement ${cal.targetArtifactMm.widthMm}×${cal.targetArtifactMm.heightMm} mm`
-              : ''
+        ? `Two-point estimate from ${cal.referenceLabel} (${cal.knownLengthMm} mm = ${cal.pixelDistance} px); assumes a front-on, same-plane photo. Apparent wall ${cal.photoRealWidthMm}×${cal.photoRealHeightMm} mm. ${
+            dimensionSource.kind === 'photo_calibration'
+              ? 'Width and height were explicitly adopted from the estimate. Depth is user-supplied.'
+              : 'Photo is context only; use the submitted manual dimensions.'
           }`
         : undefined;
 
-      const dfmReport = validateManufacturability(kb.catalog, {
+      const dfmReport: DfmReport = validateManufacturability(kb.catalog, {
         archetypeId: input.archetypeId,
         environment: input.environment,
-        dimensionsMm: effectiveDimensionsMm,
+        dimensionsMm,
         materialId: input.materialId,
         thicknessMm: input.thicknessMm,
         finishId: input.finishId,
@@ -152,6 +185,32 @@ export function registerConceptRoutes(app: FastifyInstance, ctx: AppContext) {
         ledModuleId: input.ledModuleId,
         allowSeamSplit: input.allowSeamSplit,
       });
+      dfmReport.provenance = {
+        kbVersion: kb.version,
+        scope: 'submitted_inputs_only',
+        dimensionsMm,
+        dimensionSource,
+        usesPlaceholderSpecs: Boolean(
+          material?.placeholderSpec ||
+          finish?.placeholderSpec ||
+          ledModule?.placeholderSpec ||
+          processIds.some((process) => kb.catalog.machines[KB_MACHINE[process]].placeholderSpec),
+        ),
+        notChecked: [
+          'site_fit',
+          'geometry_and_attachment',
+          'seam_layout',
+          ...(processIds.includes('cnc_router') ? ['internal_corner_geometry'] : []),
+          ...(processIds.includes('channel_bender') ? ['channel_bender_geometry'] : []),
+          ...(processIds.includes('welding') ? ['actual_weld_clearance'] : []),
+          ...(processIds.includes('paint_shop') ? ['paint_assembly_sequence'] : []),
+          ...(input.ledModuleId ? ['actual_led_cavity_depth'] : []),
+        ],
+        notice:
+          dfmReport.status === 'pass'
+            ? 'Checks passed for supplied inputs only. Shop review is still required.'
+            : 'Findings apply to supplied inputs only. Shop review is required.',
+      };
 
       const pdfBrief = brandPdf?.metadata?.pdf?.brief;
       const brandColorsHex = pdfBrief?.colorsHex ?? [];
@@ -164,56 +223,67 @@ export function registerConceptRoutes(app: FastifyInstance, ctx: AppContext) {
         role: ModelImageRole,
         label: string,
       ) => {
-        if (!assetRow.mimeType.startsWith('image/')) return;
-        const buf = await ctx.storage.getObject(assetRow.storageKey);
-        if (!buf) return;
+        const buf = await ctx.storage.getObject(assetRow.storageKey, {
+          maxBytes: MAX_UPLOAD_BYTES,
+        });
+        if (!buf)
+          throw badRequest(
+            `Reference "${label}" is missing; upload it again.`,
+            'invalid_reference_asset',
+          );
+        const { mimeType } = await inspectRaster(buf, assetRow.mimeType);
         refImages.push({
-          mimeType: assetRow.mimeType,
+          mimeType,
           base64: buf.toString('base64'),
           role,
           label,
         });
       };
 
-      if (sitePhoto) await loadRefImage(sitePhoto, 'site_photo', sitePhoto.filename);
-      if (input.siteMaskDataUrl) {
-        const b64 = input.siteMaskDataUrl.includes(',')
-          ? (input.siteMaskDataUrl.split(',').pop() ?? '')
-          : input.siteMaskDataUrl;
-        if (b64) {
+      if (!input.compileOnly) {
+        if (sitePhoto) await loadRefImage(sitePhoto, 'site_photo', sitePhoto.filename);
+        if (input.siteMaskDataUrl) {
+          const bytes = decodeUploadBase64(input.siteMaskDataUrl);
+          await inspectRaster(bytes, 'image/png');
           refImages.push({
             mimeType: 'image/png',
-            base64: b64,
+            base64: bytes.toString('base64'),
             role: 'site_mask',
             label: 'Inpainting placement mask',
           });
         }
-      }
-      for (const logoId of input.brandLogoAssetIds) {
-        const row = byId.get(logoId);
-        if (row) await loadRefImage(row, 'brand_logo', row.filename);
-      }
-      for (const styleId of input.styleRefAssetIds) {
-        const row = byId.get(styleId);
-        if (row) await loadRefImage(row, 'style_ref', row.filename);
-      }
-      if (brandPdf?.metadata?.pdf) {
-        const pageSet = new Set(
-          input.selectedPdfPages.length > 0
-            ? input.selectedPdfPages
-            : brandPdf.metadata.pdf.selectedPages,
-        );
-        const matchingThumbs = brandPdf.metadata.pdf.pages
-          .filter((p) => pageSet.has(p.pageNumber) && p.thumbnailAssetId)
-          .slice(0, 3);
-        if (matchingThumbs.length > 0) {
-          const thumbIds = matchingThumbs.map((t) => t.thumbnailAssetId!);
-          const thumbRows = await ctx.db
-            .select()
-            .from(assets)
-            .where(and(eq(assets.projectId, project.id), inArray(assets.id, thumbIds)));
-          for (const tr of thumbRows) {
-            await loadRefImage(tr, 'pdf_page', tr.filename);
+        for (const logoId of input.brandLogoAssetIds) {
+          const row = byId.get(logoId);
+          if (row) await loadRefImage(row, 'brand_logo', row.filename);
+        }
+        for (const styleId of input.styleRefAssetIds) {
+          const row = byId.get(styleId);
+          if (row) await loadRefImage(row, 'style_ref', row.filename);
+        }
+        if (brandPdf?.metadata?.pdf) {
+          const pageSet = new Set(
+            input.selectedPdfPages.length > 0
+              ? input.selectedPdfPages
+              : brandPdf.metadata.pdf.selectedPages,
+          );
+          const matchingThumbs = brandPdf.metadata.pdf.pages
+            .filter((p) => pageSet.has(p.pageNumber) && p.thumbnailAssetId)
+            .slice(0, 3);
+          if (matchingThumbs.length > 0) {
+            const thumbIds = matchingThumbs.map((t) => t.thumbnailAssetId!);
+            const thumbRows = await ctx.db
+              .select()
+              .from(assets)
+              .where(and(eq(assets.projectId, project.id), inArray(assets.id, thumbIds)));
+            for (const tr of thumbRows) {
+              if (
+                tr.status === 'ready' &&
+                tr.kind === 'pdf_page_preview' &&
+                tr.metadata?.sourceAssetId === brandPdf.id
+              ) {
+                await loadRefImage(tr, 'pdf_page', tr.filename);
+              }
+            }
           }
         }
       }
@@ -226,7 +296,7 @@ export function registerConceptRoutes(app: FastifyInstance, ctx: AppContext) {
         finish,
         ledModule,
         environment: input.environment,
-        dimensionsMm: effectiveDimensionsMm,
+        dimensionsMm,
         thicknessMm: input.thicknessMm,
         brandColorsHex,
         brandNotes,
@@ -238,22 +308,24 @@ export function registerConceptRoutes(app: FastifyInstance, ctx: AppContext) {
       const negativeConstraints = fallbackCompiled.negativeConstraints;
       let promptCompiler = 'deterministic-kb';
 
-      try {
-        const compilerRes = await ctx.modelRouter.generate({
-          task: 'prompt-compilation',
-          orgId: project.orgId,
-          system:
-            'You are SpaceCrafter Senior Architectural Signage Director. Compile a single crisp, physically grounded image-generation prompt integrating exact substrate thicknesses, finishes, LED color temperature, brand colors, and real site-photo scale. Reply with the prompt text only.',
-          prompt: `User prompt: ${input.prompt}\nPhysical spec: ${dfmReport.compiledConstraintsSummary}\nCalibration: ${calibrationSummary ?? 'None'}\nBrand colors: ${brandColorsHex.join(', ') || 'None'}\nBrand brief: ${brandNotes ?? 'None'}\nDFM status: ${dfmReport.status} (${dfmReport.violations.length} notes)`,
-          images: refImages.slice(0, 3),
-          maxTokens: 450,
-        });
-        compiledPrompt = compilerRes.text;
-        promptCompiler = `${compilerRes.provider}:${compilerRes.model}`;
-      } catch {
-        // Graceful fallback to deterministic KB prompt compiler when text LLM keys are missing
-        promptCompiler = 'deterministic-kb-fallback';
+      if (!input.compileOnly) {
+        try {
+          const compilerRes = await ctx.modelRouter.generate({
+            task: 'prompt-compilation',
+            orgId: project.orgId,
+            system:
+              'Compile a concise architectural signage concept prompt. Use the submitted dimensions, substrate, finish and brand context. Photo calibration is an estimate, not a survey; depict an illustrative concept, not a verified installation or fabrication drawing. Reply with the prompt text only.',
+            prompt: `User prompt: ${input.prompt}\nSubmitted spec: ${dfmReport.compiledConstraintsSummary}\nPhoto estimate: ${calibrationSummary ?? 'None'}\nBrand colors: ${brandColorsHex.join(', ') || 'None'}\nBrand brief: ${brandNotes ?? 'None'}\nAdvisory DFM status: ${dfmReport.status} (${dfmReport.violations.length} notes)`,
+            images: refImages.slice(0, 3),
+            maxTokens: 450,
+          });
+          compiledPrompt = compilerRes.text;
+          promptCompiler = `${compilerRes.provider}:${compilerRes.model}`;
+        } catch {
+          promptCompiler = 'deterministic-kb-fallback';
+        }
       }
+      compiledPrompt = `${compiledPrompt} ${CONCEPT_NOTICE}`;
 
       const refSummary: ConceptDto['referenceSummary'] = {
         sitePhotoAssetId: input.sitePhotoAssetId ?? null,
@@ -262,6 +334,8 @@ export function registerConceptRoutes(app: FastifyInstance, ctx: AppContext) {
         brandPdfAssetId: input.brandPdfAssetId ?? null,
         selectedPdfPages: input.selectedPdfPages,
         processIds,
+        dimensionsMm,
+        dimensionSource,
       };
 
       if (input.compileOnly) {
@@ -298,11 +372,12 @@ export function registerConceptRoutes(app: FastifyInstance, ctx: AppContext) {
         });
 
         const imgBytes = Buffer.from(imgRes.imageBase64, 'base64');
+        const verified = await inspectRaster(imgBytes, imgRes.mimeType);
         const assetId = randomUUID();
-        const ext = imgRes.mimeType.includes('jpeg') ? 'jpg' : 'png';
+        const ext = verified.mimeType === 'image/jpeg' ? 'jpg' : verified.mimeType.split('/')[1];
         const filename = `concept-${assetId.slice(0, 8)}.${ext}`;
         const storageKey = `org/${project.orgId}/projects/${project.id}/concepts/${assetId}-${filename}`;
-        const stored = await ctx.storage.putObject(storageKey, imgBytes, imgRes.mimeType);
+        const stored = await ctx.storage.putObject(storageKey, imgBytes, verified.mimeType);
 
         const [imgAsset] = await ctx.db
           .insert(assets)
@@ -313,12 +388,14 @@ export function registerConceptRoutes(app: FastifyInstance, ctx: AppContext) {
             uploadedBy: req.auth!.user.id,
             kind: 'generated_concept',
             filename,
-            mimeType: imgRes.mimeType,
+            ...verified,
             sizeBytes: stored.sizeBytes,
             sha256: stored.sha256,
             storageKey,
             status: 'ready',
-            metadata: { notes: `Generated by ${imgRes.provider}:${imgRes.model}` },
+            metadata: {
+              notes: `Generated by ${imgRes.provider}:${imgRes.model}. ${CONCEPT_NOTICE}`,
+            },
           })
           .returning();
 

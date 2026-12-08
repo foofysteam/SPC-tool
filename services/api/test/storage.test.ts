@@ -61,4 +61,27 @@ describe('Private Asset Storage & Signed URLs', () => {
     });
     expect(up.url).toContain('X-Amz-Expires=120');
   });
+
+  it('sets PDF downloads as attachments and bounds reads of staged remote objects', async () => {
+    const s3 = new S3StorageDriver(
+      {
+        bucket: 'spc-private',
+        region: 'us-east-1',
+        endpoint: 'https://storage.example.invalid',
+        accessKeyId: 'test-key',
+        secretAccessKey: 'test-secret',
+      },
+      async () => new Response(new Uint8Array([0, 1, 2, 3])),
+    );
+    const download = await s3.createSignedDownloadUrl('org/a/brand.pdf', {
+      filename: 'brand.pdf',
+      contentType: 'application/pdf',
+    });
+    expect(new URL(download.url).searchParams.get('response-content-disposition')).toBe(
+      'attachment; filename="brand.pdf"',
+    );
+    await expect(
+      s3.getObject('org/a/pending-assets/brand.pdf', { maxBytes: 2 }),
+    ).rejects.toMatchObject({ status: 413, code: 'payload_too_large' });
+  });
 });

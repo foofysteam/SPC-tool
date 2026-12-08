@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import type { ScaleCalibrationResult } from './calibration';
+import {
+  conceptDimensionSourceSchema,
+  type ConceptDimensionSource,
+  type ScaleCalibrationResult,
+} from './calibration';
 import type { DfmReport } from './dfm';
 import { SHOP_PROCESSES, type ShopProcessId } from './kb';
 import type { ModelProviderId } from './model-router';
@@ -125,6 +129,7 @@ export const generateConceptRequestSchema = z.object({
     height: z.number().positive(),
     depth: z.number().positive(),
   }),
+  dimensionSource: conceptDimensionSourceSchema.optional(),
   processIds: z.array(z.enum(SHOP_PROCESSES)).min(1).optional(),
   allowSeamSplit: z.boolean().optional(),
   sitePhotoAssetId: z.string().uuid().nullable().optional(),
@@ -161,6 +166,9 @@ export interface ConceptDto {
     brandPdfAssetId: string | null;
     selectedPdfPages: number[];
     processIds: ShopProcessId[];
+    /** Optional when reading concepts recorded before dimension provenance was captured. */
+    dimensionsMm?: GenerateConceptRequest['dimensionsMm'];
+    dimensionSource?: ConceptDimensionSource;
   };
   createdAt: string;
 }

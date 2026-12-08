@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createTestEnv, type TestEnv } from './helpers';
+import { pdfFixture, pngFixture } from './reference-fixtures';
 
 let env: TestEnv | null = null;
 
@@ -9,25 +10,8 @@ afterEach(async () => {
   env = null;
 });
 
-function createSamplePdfBase64(): string | null {
-  const res = spawnSync(
-    'python3',
-    [
-      '-c',
-      [
-        'import base64, fitz',
-        'doc = fitz.open()',
-        'p = doc.new_page(width=400, height=300)',
-        'p.draw_rect(fitz.Rect(20, 20, 120, 80), fill=(0.8, 0.1, 0.2))',
-        'p.insert_text((30, 120), "Brand Book Spec: 2400mm x 600mm Halo Sign", fontsize=12)',
-        'print(base64.b64encode(doc.tobytes()).decode())',
-      ].join('; '),
-    ],
-    { encoding: 'utf8' },
-  );
-  if (res.status !== 0) return null;
-  return res.stdout.trim();
-}
+const pythonBin = process.env.PYTHON_BIN ?? 'python3';
+const hasPdfRuntime = spawnSync(pythonBin, ['-c', 'import pymupdf']).status === 0;
 
 describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () => {
   it('supports 2-step signed upload, private download URLs, and enforces tenant isolation', async () => {
@@ -67,7 +51,7 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
     });
 
     // 2-step signed upload by designer
-    const bytes = Buffer.from('fake-png-bytes-1234');
+    const bytes = pngFixture();
     const step1 = await env.api(
       designer.tokens.accessToken,
       'POST',
@@ -99,8 +83,16 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
     );
     expect(confirm.status).toBe(200);
     expect(confirm.json.asset.status).toBe('ready');
+    expect(confirm.json.asset).toMatchObject({ widthPx: 4, heightPx: 3 });
     expect(confirm.json.asset.signedUrl).toContain('/v1/assets/signed/');
 
+    // The PUT URL cannot replace verified bytes after confirmation.
+    await env.app.inject({
+      method: 'PUT',
+      url: uploadPath,
+      headers: { 'content-type': 'image/png' },
+      payload: Buffer.alloc(bytes.length),
+    });
     // Fetch via signed URL without Bearer token
     const dlPath = new URL(confirm.json.asset.signedUrl).pathname;
     const dlRes = await env.app.inject({ method: 'GET', url: dlPath });
@@ -122,6 +114,74 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
       `/v1/projects/${projA.json.project.id}/assets`,
     );
     expect(listB.status).toBe(404);
+  });
+
+  it('rejects invalid and mismatched reference bytes without replacing the last ready photo', async () => {
+    env = await createTestEnv();
+    const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
+      name: 'Refs',
+      kind: 'client',
+    });
+    const proj = await env.api(env.adminToken, 'POST', '/v1/admin/projects', {
+      name: 'References',
+      orgId: org.json.org.id,
+    });
+    const path = `/v1/projects/${proj.json.project.id}/assets`;
+    const bytes = pngFixture();
+    const photo = { kind: 'site_photo', filename: 'photo.png', mimeType: 'image/png' };
+    const valid = await env.api(env.adminToken, 'POST', path, {
+      ...photo,
+      mimeType: 'application/octet-stream',
+      widthPx: 500,
+      heightPx: 500,
+      dataBase64: bytes.toString('base64'),
+    });
+    expect(valid.status).toBe(201);
+    expect(valid.json.asset).toMatchObject({ widthPx: 4, heightPx: 3, mimeType: 'image/png' });
+    for (const upload of [
+      { ...photo, dataBase64: Buffer.from('plain text').toString('base64') },
+      { ...photo, dataBase64: bytes.subarray(0, 40).toString('base64') },
+      { ...photo, mimeType: 'image/webp', dataBase64: bytes.toString('base64') },
+      {
+        ...photo,
+        kind: 'brand_pdf',
+        mimeType: 'application/pdf',
+        dataBase64: bytes.toString('base64'),
+      },
+      {
+        ...photo,
+        kind: 'brand_pdf',
+        mimeType: 'application/pdf',
+        dataBase64: Buffer.from('%PDF-1.7\n%%EOF\n').toString('base64'),
+      },
+      { ...photo, dataBase64: 'https://example.invalid/anything' },
+      { ...photo, kind: 'pdf_page_preview', dataBase64: bytes.toString('base64') },
+    ]) {
+      const rejected = await env.api(env.adminToken, 'POST', path, upload);
+      expect(rejected.status, JSON.stringify(rejected.json)).toBe(400);
+    }
+
+    const slot = await env.api(env.adminToken, 'POST', `${path}/upload-url`, {
+      ...photo,
+      sizeBytes: bytes.length,
+    });
+    expect(slot.status).toBe(201);
+    const uploaded = await env.app.inject({
+      method: 'PUT',
+      url: new URL(slot.json.uploadUrl).pathname,
+      headers: { 'content-type': 'image/png' },
+      payload: Buffer.alloc(bytes.length),
+    });
+    expect(uploaded.statusCode).toBe(200);
+    const confirmUrl = `${path}/${slot.json.asset.id}/confirm`;
+    expect((await env.api(env.adminToken, 'POST', confirmUrl)).status).toBe(400);
+    const listing = await env.api(env.adminToken, 'GET', path);
+    expect(
+      listing.json.assets.filter((asset: { status: string }) => asset.status === 'ready'),
+    ).toEqual([expect.objectContaining({ id: valid.json.asset.id })]);
+    expect(
+      listing.json.assets.find((asset: { id: string }) => asset.id === slot.json.asset.id),
+    ).toMatchObject({ status: 'pending_upload', signedUrl: null });
   });
 
   it('calibrates 2-point site photo scale and writes true-scale 1:1 SVG and DXF artifacts', async () => {
@@ -147,12 +207,28 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
         kind: 'site_photo',
         filename: 'wall.png',
         mimeType: 'image/png',
-        dataBase64: Buffer.from('png').toString('base64'),
+        dataBase64: pngFixture(2000, 1000).toString('base64'),
         widthPx: 2000,
         heightPx: 1000,
       },
     );
     expect(uploaded.status).toBe(201);
+
+    const mismatch = await env.api(
+      designer.tokens.accessToken,
+      'POST',
+      `/v1/projects/${proj.json.project.id}/assets/${uploaded.json.asset.id}/calibrate`,
+      {
+        pointA: { x: 0.1, y: 0.5 },
+        pointB: { x: 0.6, y: 0.5 },
+        knownLengthMm: 2000,
+        imageWidthPx: 1000,
+        imageHeightPx: 1000,
+        generateArtifacts: false,
+      },
+    );
+    expect(mismatch.status).toBe(400);
+    expect(mismatch.json.error.code).toBe('image_dimensions_mismatch');
 
     const calRes = await env.api(
       designer.tokens.accessToken,
@@ -189,6 +265,7 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
     expect(svgDownload.body).toContain('width="4240mm"');
     expect(svgDownload.body).toContain('ARTIFACT 1:1 (2000 × 500 × 75 mm)');
     expect(svgDownload.body).toContain('304 Stainless Steel 1.5mm');
+    expect(svgDownload.body).toContain('Not for fabrication');
 
     const dxfDownload = await env.app.inject({
       method: 'GET',
@@ -197,53 +274,122 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
     expect(dxfDownload.statusCode).toBe(200);
     expect(dxfDownload.body).toContain('$INSUNITS');
     expect(dxfDownload.body).toContain('SIGN_ENVELOPE');
+    expect(dxfDownload.body).toContain('NOT FOR FABRICATION');
   });
 
-  it('ingests a brand PDF via the Python compute worker and extracts thumbnails, colors, and dimensions', async () => {
-    const pdfB64 = createSamplePdfBase64();
-    if (!pdfB64) return; // skip gracefully only if pymupdf is absent on host
+  it.skipIf(!hasPdfRuntime)(
+    'ingests a brand PDF via the Python compute worker and extracts thumbnails, colors, and dimensions',
+    async () => {
+      const pdfB64 = pdfFixture().toString('base64');
+      env = await createTestEnv({ PYTHON_BIN: pythonBin });
+      const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
+        name: 'PDF Org',
+        kind: 'client',
+      });
+      const proj = await env.api(env.adminToken, 'POST', '/v1/admin/projects', {
+        name: 'Brand Rollout',
+        orgId: org.json.org.id,
+      });
+      const designer = await env.createActiveUser({
+        email: 'pdf@spc.test',
+        role: 'designer',
+      });
 
-    env = await createTestEnv();
+      const pdfAsset = await env.api(
+        designer.tokens.accessToken,
+        'POST',
+        `/v1/projects/${proj.json.project.id}/assets`,
+        {
+          kind: 'brand_pdf',
+          filename: 'brand-guidelines.pdf',
+          mimeType: 'application/pdf',
+          dataBase64: pdfB64,
+        },
+      );
+      expect(pdfAsset.status).toBe(201);
+
+      const ingestRes = await env.api(
+        designer.tokens.accessToken,
+        'POST',
+        `/v1/projects/${proj.json.project.id}/assets/${pdfAsset.json.asset.id}/ingest-pdf`,
+        { selectedPages: [1], synthesizeBrief: true },
+      );
+      expect(ingestRes.status).toBe(200);
+      expect(ingestRes.json.pdf.pageCount).toBe(1);
+      expect(ingestRes.json.pdf.pages[0].thumbnailUrl).toContain('/v1/assets/signed/');
+      expect(ingestRes.json.pdf.brief.colorsHex.some((c: string) => c.startsWith('#'))).toBe(true);
+      expect(
+        ingestRes.json.pdf.brief.dimensionsMentioned.some((d: string) => d.includes('2400mm')),
+      ).toBe(true);
+      // Since no model keys are set in test env, brief synthesis records graceful warning instead of crashing
+      expect(ingestRes.json.pdf.brief.warning).toMatch(
+        /synthesis is unavailable.*extracted PDF pages are still available/i,
+      );
+      expect(ingestRes.json.pdf.pages[0]).toMatchObject({ pageNumber: 1 });
+      const list = await env.api(
+        designer.tokens.accessToken,
+        'GET',
+        `/v1/projects/${proj.json.project.id}/assets`,
+      );
+      expect(
+        list.json.assets.find((a: { kind: string }) => a.kind === 'pdf_page_preview'),
+      ).toMatchObject({ mimeType: 'image/png', widthPx: 720, heightPx: 540 });
+
+      const invalidPage = await env.api(
+        designer.tokens.accessToken,
+        'POST',
+        `/v1/projects/${proj.json.project.id}/assets/${pdfAsset.json.asset.id}/ingest-pdf`,
+        { selectedPages: [1, 2], synthesizeBrief: false },
+      );
+      expect(invalidPage.status).toBe(422);
+      expect(invalidPage.json.error.message).toMatch(/check the page numbers/i);
+      const afterFailure = await env.api(
+        designer.tokens.accessToken,
+        'GET',
+        `/v1/projects/${proj.json.project.id}/assets`,
+      );
+      expect(afterFailure.json.assets).toHaveLength(2);
+    },
+  );
+
+  it('keeps uploaded PDFs downloadable when extraction is unavailable and returns a safe support reference', async () => {
+    env = await createTestEnv({ PYTHON_BIN: '/private/internal/path/no-python' });
     const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
-      name: 'PDF Org',
+      name: 'PDF',
       kind: 'client',
     });
     const proj = await env.api(env.adminToken, 'POST', '/v1/admin/projects', {
-      name: 'Brand Rollout',
+      name: 'Brand',
       orgId: org.json.org.id,
     });
-    const designer = await env.createActiveUser({
-      email: 'pdf@spc.test',
-      role: 'designer',
+    const path = `/v1/projects/${proj.json.project.id}/assets`;
+    const upload = await env.api(env.adminToken, 'POST', path, {
+      kind: 'brand_pdf',
+      filename: 'brand.pdf',
+      mimeType: 'application/pdf',
+      dataBase64: pdfFixture().toString('base64'),
     });
-
-    const pdfAsset = await env.api(
-      designer.tokens.accessToken,
+    expect(upload.status).toBe(201);
+    const downloaded = await env.app.inject({ url: new URL(upload.json.asset.signedUrl).pathname });
+    expect(downloaded.headers['content-disposition']).toMatch(/^attachment/);
+    const ingest = await env.api(
+      env.adminToken,
       'POST',
-      `/v1/projects/${proj.json.project.id}/assets`,
+      `${path}/${upload.json.asset.id}/ingest-pdf`,
       {
-        kind: 'brand_pdf',
-        filename: 'brand-guidelines.pdf',
-        mimeType: 'application/pdf',
-        dataBase64: pdfB64,
+        selectedPages: [1],
+        synthesizeBrief: false,
       },
     );
-    expect(pdfAsset.status).toBe(201);
-
-    const ingestRes = await env.api(
-      designer.tokens.accessToken,
-      'POST',
-      `/v1/projects/${proj.json.project.id}/assets/${pdfAsset.json.asset.id}/ingest-pdf`,
-      { selectedPages: [1], synthesizeBrief: true },
-    );
-    expect(ingestRes.status).toBe(200);
-    expect(ingestRes.json.pdf.pageCount).toBe(1);
-    expect(ingestRes.json.pdf.pages[0].thumbnailUrl).toContain('/v1/assets/signed/');
-    expect(ingestRes.json.pdf.brief.colorsHex.some((c: string) => c.startsWith('#'))).toBe(true);
-    expect(ingestRes.json.pdf.brief.dimensionsMentioned).toContain('2400mm');
-    // Since no model keys are set in test env, brief synthesis records graceful warning instead of crashing
-    expect(ingestRes.json.pdf.brief.warning).toMatch(
-      /ANTHROPIC_API_KEY|GEMINI_API_KEY|configured/i,
-    );
+    expect(ingest.status).toBe(503);
+    expect(ingest.json.error).toMatchObject({
+      code: 'compute_worker_unavailable',
+      message: expect.stringMatching(/retry.*reference/i),
+    });
+    expect(JSON.stringify(ingest.json)).not.toMatch(/internal\/path|ENOENT|traceback/i);
+    const list = await env.api(env.adminToken, 'GET', path);
+    expect(list.json.assets).toEqual([
+      expect.objectContaining({ id: upload.json.asset.id, status: 'ready' }),
+    ]);
   });
 });

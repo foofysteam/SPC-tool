@@ -1,5 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 import type { S3StorageConfig } from '../config';
+import { AppError } from '../errors';
+import { readResponseBytes } from '../response-bytes';
 import type { SignedUrlResult, StorageDriver, StoredObjectMeta } from './types';
 
 function sha256Hex(data: Buffer | string): string {
@@ -158,14 +160,24 @@ export class S3StorageDriver implements StorageDriver {
     return { sizeBytes: data.length, sha256: sha256Hex(data) };
   }
 
-  async getObject(key: string): Promise<Buffer | null> {
+  async getObject(key: string, opts?: { maxBytes?: number }): Promise<Buffer | null> {
     const req = this.signedHeadersRequest('GET', key, null);
     const res = await this.fetchFn(req.url, { method: 'GET', headers: req.headers });
     if (res.status === 404) return null;
     if (!res.ok) {
       throw new Error(`S3 getObject failed (${res.status})`);
     }
-    return Buffer.from(await res.arrayBuffer());
+    if (opts?.maxBytes === undefined) return Buffer.from(await res.arrayBuffer());
+    return readResponseBytes(
+      res,
+      opts.maxBytes,
+      () =>
+        new AppError(
+          413,
+          'payload_too_large',
+          `The file exceeds the ${opts.maxBytes}-byte upload limit.`,
+        ),
+    );
   }
 
   async headObject(key: string): Promise<StoredObjectMeta | null> {
@@ -189,8 +201,9 @@ export class S3StorageDriver implements StorageDriver {
     const ttl = Math.max(10, Math.min(3600, opts.ttlSeconds ?? 300));
     const extra: Record<string, string> = {};
     if (opts.filename) {
+      const disposition = opts.contentType === 'application/pdf' ? 'attachment' : 'inline';
       extra['response-content-disposition'] =
-        `inline; filename="${opts.filename.replaceAll('"', '')}"`;
+        `${disposition}; filename="${opts.filename.replaceAll('"', '')}"`;
     }
     if (opts.contentType) {
       extra['response-content-type'] = opts.contentType;
