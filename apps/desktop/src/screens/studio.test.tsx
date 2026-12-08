@@ -272,7 +272,7 @@ describe('CAD Studio workflow in WorkspaceScreen', () => {
     await userEvent.click(screen.getByRole('tab', { name: 'Cycles Render' }));
     await userEvent.click(screen.getByRole('button', { name: 'Render with Cycles' }));
     expect(await screen.findByText('Cached')).toBeInTheDocument();
-    expect(await screen.findByAltText('Cycles render hero_three_quarter')).toBeInTheDocument();
+    expect(await screen.findByRole('img', { name: 'Cycles render: Hero ¾ studio' })).toBeVisible();
 
     await userEvent.click(screen.getByRole('button', { name: 'Concepts' }));
     expect(screen.getByRole('heading', { name: 'Private Asset Vault' })).toBeInTheDocument();
