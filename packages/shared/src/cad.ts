@@ -107,7 +107,16 @@ export const cadOpSchema = z.discriminatedUnion('type', [
 export type CadOp = z.infer<typeof cadOpSchema>;
 
 export const updateOpsSchema = z.object({
-  ops: z.array(cadOpSchema).max(200),
+  ops: z
+    .array(
+      cadOpSchema.refine(
+        (op) =>
+          !(op.type === 'cutout' && op.shape === 'svg') &&
+          !(op.type === 'artwork' && op.source === 'svg'),
+        'SVG CAD operations are unavailable until SVG geometry import is verified.',
+      ),
+    )
+    .max(200),
 });
 export type UpdateOpsInput = z.infer<typeof updateOpsSchema>;
 
@@ -128,67 +137,108 @@ export const uploadStepSessionSchema = z.object({
   stepBase64: z.string().min(16),
 });
 
-export interface PlanarFaceMetadata {
-  faceId: string;
-  partId: string;
-  normal: [number, number, number];
-  origin: [number, number, number];
-  uAxis: [number, number, number];
-  vAxis: [number, number, number];
-  bounds2d: { uMin: number; uMax: number; vMin: number; vMax: number };
-  areaMm2: number;
-}
+const vec3 = z.tuple([z.number(), z.number(), z.number()]);
+const bboxSchema = z.object({
+  min: vec3,
+  max: vec3,
+  size: vec3,
+  center: vec3.optional(),
+});
+const materialAssignmentSchema = z.object({
+  materialId: z.string().min(1),
+  customHex: z.string().nullable().optional(),
+});
+const planarFaceMetadataSchema = z.object({
+  faceId: z.string().min(1),
+  partId: z.string().min(1),
+  normal: vec3,
+  origin: vec3,
+  uAxis: vec3,
+  vAxis: vec3,
+  bounds2d: z
+    .object({
+      uMin: z.number(),
+      uMax: z.number(),
+      vMin: z.number(),
+      vMax: z.number(),
+    })
+    .refine((b) => b.uMin <= b.uMax && b.vMin <= b.vMax),
+  areaMm2: z.number().nonnegative(),
+  centroid: vec3.optional(),
+});
+export type PlanarFaceMetadata = z.infer<typeof planarFaceMetadataSchema>;
 
-export interface PartMetadata {
-  partId: string;
-  name: string;
-  materialId: string;
-  customHex?: string | null;
-  volumeMm3: number;
-  surfaceAreaMm2: number;
-  bbox: {
-    min: [number, number, number];
-    max: [number, number, number];
-    size: [number, number, number];
-  };
-  planarFaces: PlanarFaceMetadata[];
-}
+const partMetadataSchema = materialAssignmentSchema.extend({
+  partId: z.string().min(1),
+  name: z.string(),
+  volumeMm3: z.number().nonnegative(),
+  surfaceAreaMm2: z.number().nonnegative(),
+  bbox: bboxSchema,
+  planarFaces: z.array(planarFaceMetadataSchema),
+  bboxSize: vec3.optional(),
+  centroid: vec3.optional(),
+  faceIds: z.array(z.string()).optional(),
+});
+export type PartMetadata = z.infer<typeof partMetadataSchema>;
 
-export interface DfmIssue {
-  severity: 'info' | 'warning' | 'error';
-  code: string;
-  message: string;
-  partId?: string | null;
-}
+const dfmIssueSchema = z.object({
+  severity: z.enum(['info', 'warning', 'error']),
+  code: z.string().min(1),
+  message: z.string().min(1),
+  partId: z.string().nullable().optional(),
+  opId: z.string().nullable().optional(),
+  process: z.string().optional(),
+  fixHint: z.string().optional(),
+});
+export type DfmIssue = z.infer<typeof dfmIssueSchema>;
 
-export interface CadMetadata {
-  sourceUnits: string;
-  units: 'mm';
-  solidCount: number;
-  planarFaceCount: number;
-  bbox: {
-    min: [number, number, number];
-    max: [number, number, number];
-    size: [number, number, number];
-  };
-  parts: PartMetadata[];
-  faceMaterialOverrides: Record<string, { materialId: string; customHex?: string | null }>;
-  uvDecals: Array<{
-    opId: string;
-    partId: string;
-    faceId: string;
-    source: string;
-    text?: string | null;
-    xMm: number;
-    yMm: number;
-    fontSizeMm: number;
-    materialId: string;
-    customHex?: string | null;
-  }>;
-  dfmIssues: DfmIssue[];
-  appliedOpsCount: number;
-  warnings: string[];
-}
+const cadMetadataSchema = z.object({
+  contractVersion: z.literal(1).optional(),
+  sourceUnits: z.string().min(1),
+  units: z.literal('mm'),
+  solidCount: z.number().int().nonnegative(),
+  planarFaceCount: z.number().int().nonnegative(),
+  bbox: bboxSchema,
+  parts: z.array(partMetadataSchema),
+  faceMaterialOverrides: z.record(z.string(), materialAssignmentSchema),
+  uvDecals: z.array(
+    materialAssignmentSchema.extend({
+      opId: z.string().min(1),
+      partId: z.string().min(1),
+      faceId: z.string().min(1),
+      source: z.enum(['text', 'svg']),
+      text: z.string().nullable().optional(),
+      xMm: z.number(),
+      yMm: z.number(),
+      fontSizeMm: z.number().positive(),
+    }),
+  ),
+  dfmIssues: z.array(dfmIssueSchema),
+  dfmCoverage: z
+    .object({
+      rulesVersion: z.string().min(1),
+      notChecked: z.array(z.string().min(1)).min(1),
+    })
+    .optional(),
+  appliedOpsCount: z.number().int().nonnegative(),
+  warnings: z.array(z.string()),
+  volumeMm3: z.number().nonnegative().optional(),
+  surfaceAreaMm2: z.number().nonnegative().optional(),
+  planarFaces: z.array(planarFaceMetadataSchema).optional(),
+  appliedMaterials: z.record(z.string(), materialAssignmentSchema).optional(),
+});
+export type CadMetadata = z.infer<typeof cadMetadataSchema>;
+
+// The live worker must include coverage and version even though pre-contract rows
+// and other CadMetadata callers may not have those fields.
+export const cadComputeMetadataSchema = cadMetadataSchema.required({
+  contractVersion: true,
+  dfmCoverage: true,
+  volumeMm3: true,
+  surfaceAreaMm2: true,
+  planarFaces: true,
+  appliedMaterials: true,
+});
 
 export interface CadSessionDto {
   id: string;
@@ -216,11 +266,12 @@ export type SheetProjection = z.infer<typeof sheetProjectionSchema>;
 export const sheetSizeSchema = z.enum(['A3', 'A2', 'A1', 'ANSI_C', 'ANSI_D']);
 export type SheetSize = z.infer<typeof sheetSizeSchema>;
 
+const sheetPurposeSchema = z.enum(['permit', 'fabrication']);
 export const sheetExportRequestSchema = z.object({
   format: sheetExportFormatSchema.default('pdf'),
   projection: sheetProjectionSchema.default('third_angle'),
   sheetSize: sheetSizeSchema.default('A3'),
-  purpose: z.enum(['permit', 'fabrication']).default('permit'),
+  purpose: sheetPurposeSchema.default('permit'),
   includeIsometric: z.boolean().default(true),
   title: z.string().min(1).max(160).optional(),
   projectName: z.string().min(1).max(160).optional(),
@@ -229,6 +280,25 @@ export const sheetExportRequestSchema = z.object({
   author: z.string().min(1).max(120).optional(),
 });
 export type SheetExportRequest = z.infer<typeof sheetExportRequestSchema>;
+
+export const sheetComputeMetadataSchema = z.object({
+  contractVersion: z.literal(1),
+  format: sheetExportFormatSchema,
+  scaleRatio: z.string().regex(/^1:[1-9]\d*(\.\d+)?$/),
+  units: z.literal('mm'),
+  paperSize: sheetSizeSchema.nullable(),
+  sheetMode: sheetPurposeSchema,
+  projection: sheetProjectionSchema,
+  title: z.string().min(1),
+  revision: z.string().min(1),
+  artifactKind: z.enum(['scaled_drawing', 'model_space_projection']),
+  bboxMm: vec3,
+  views: z.record(
+    z.string(),
+    z.object({ widthMm: z.number().nonnegative(), heightMm: z.number().nonnegative() }),
+  ),
+  svgPreview: z.string().optional(),
+});
 
 export interface CadExportDto {
   id: string;

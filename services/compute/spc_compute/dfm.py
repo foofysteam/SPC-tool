@@ -7,14 +7,33 @@ from typing import Any
 from .materials import MATERIALS, SHOP_CONSTRAINTS
 
 
+DFM_COVERAGE = {
+    "rulesVersion": "cad-placeholder-v1",
+    "notChecked": [
+        "channel_bender_geometry",
+        "weld_clearance",
+        "paint_assembly_order",
+        "actual_led_cavity_depth",
+        "actual_cutout_edge_clearance",
+    ],
+}
+
+
 def validate_dfm(
     bbox_size: tuple[float, float, float],
     parts: list[dict[str, Any]],
-    planar_faces: list[dict[str, Any]],
     ops: list[dict[str, Any]],
     applied_materials: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    issues: list[dict[str, Any]] = []
+    issues: list[dict[str, Any]] = [{
+        "severity": "info",
+        "code": "dfm_not_checked",
+        "process": "Shop Review",
+        "message": (
+            "Advisory placeholder rules only. Channel-bender geometry, weld clearance, paint assembly "
+            "order, actual LED cavity depth, and cutout boundary clearance were not checked."
+        ),
+    }]
     dx, dy, dz = bbox_size
     dims_sorted = sorted([dx, dy, dz], reverse=True)
     max_span, mid_span, min_span = dims_sorted[0], dims_sorted[1], dims_sorted[2]
@@ -85,7 +104,7 @@ def validate_dfm(
                     "code": "tig_weld_min_thickness",
                     "process": "Aluminum / Hand Welding",
                     "message": (
-                        f"Part '{part['name']}' minimum thickness ({min_thick:.2f} mm) is below "
+                        f"Part '{part['name']}' smallest bounding-box dimension ({min_thick:.2f} mm) is below "
                         f"TIG weld threshold ({SHOP_CONSTRAINTS['aluminum_tig_min_thickness_mm']:.1f} mm [PLACEHOLDER])."
                     ),
                     "fixHint": "Increase sheet gauge to >= 1.5 mm or use mechanical standoffs/rivets.",
@@ -104,8 +123,8 @@ def validate_dfm(
                 "code": "paint_before_acrylic_order",
                 "process": "Paint Shop / Assembly Order",
                 "message": (
-                    "Painted/powder-coated metal and acrylic/LED components detected: "
-                    "oven cure must complete strictly before acrylic & LED assembly."
+                    "Painted/powder-coated metal and acrylic/LED components detected. "
+                    "Verify oven cure is complete before acrylic & LED assembly."
                 ),
                 "fixHint": "Specify post-cure mechanical/VHB mounting in fabrication sheet notes.",
             }
@@ -118,14 +137,13 @@ def validate_dfm(
                 "code": "led_cavity_depth",
                 "process": "General Fabrication / LED",
                 "message": (
-                    f"Overall depth ({min_span:.1f} mm) is shallower than "
-                    f"{SHOP_CONSTRAINTS['led_min_cavity_depth_mm']:.0f} mm LED diffusion depth [PLACEHOLDER]."
+                    f"Smallest overall span ({min_span:.1f} mm) is below the "
+                    f"{SHOP_CONSTRAINTS['led_min_cavity_depth_mm']:.0f} mm LED diffusion guideline [PLACEHOLDER]. "
+                    "Actual cavity depth was not measured."
                 ),
                 "fixHint": "Deepen return depth or switch to high-density edge-lit diffuser optics.",
             }
         )
-
-    face_map = {f["faceId"]: f for f in planar_faces}
 
     for op in ops:
         op_id = op.get("id")
@@ -152,7 +170,10 @@ def validate_dfm(
                 )
         elif op_type == "cutout":
             shape = op.get("shape")
-            if shape == "rect" and (op.get("cornerRadiusMm") or 0.0) < SHOP_CONSTRAINTS["cnc_min_internal_corner_radius_mm"]:
+            if shape == "rect" or (
+                shape == "rounded_rect"
+                and op.get("cornerRadiusMm", 3.0) < SHOP_CONSTRAINTS["cnc_min_internal_corner_radius_mm"]
+            ):
                 issues.append(
                     {
                         "severity": "warning",
@@ -167,7 +188,7 @@ def validate_dfm(
                     }
                 )
             if shape in ("circle", "hole_pattern"):
-                diam = float(op.get("diameterMm") or 0.0)
+                diam = float(op.get("diameterMm", 10.0 if shape == "circle" else 6.0))
                 if 0 < diam < SHOP_CONSTRAINTS["min_hole_diameter_mm"]:
                     issues.append(
                         {
@@ -176,26 +197,6 @@ def validate_dfm(
                             "process": "CNC / Drilling",
                             "message": f"Hole diameter ({diam:.1f} mm) is smaller than 2.0 mm standard drill/laser minimum.",
                             "fixHint": "Increase hole diameter to >= 3.0 mm for M3/M4 standoffs.",
-                            "opId": op_id,
-                        }
-                    )
-            face = face_map.get(op.get("faceId", ""))
-            if face:
-                b = face["bounds2d"]
-                u = float(op.get("uMm") or 0.0)
-                v = float(op.get("vMm") or 0.0)
-                half_w = float(op.get("widthMm") or op.get("diameterMm") or 0.0) / 2.0
-                half_h = float(op.get("heightMm") or op.get("diameterMm") or 0.0) / 2.0
-                margin_u = min((u - half_w) - b["minU"], b["maxU"] - (u + half_w))
-                margin_v = min((v - half_h) - b["minV"], b["maxV"] - (v + half_h))
-                if min(margin_u, margin_v) < SHOP_CONSTRAINTS["min_cutout_edge_margin_mm"]:
-                    issues.append(
-                        {
-                            "severity": "warning",
-                            "code": "cutout_edge_clearance",
-                            "process": "General Fabrication",
-                            "message": "Cutout comes within 3.0 mm of face boundary; risk of edge tear-out.",
-                            "fixHint": "Move cutout inward so wall margin is >= 3.0 mm (or >= 1.5x thickness).",
                             "opId": op_id,
                         }
                     )
@@ -211,7 +212,7 @@ def validate_dfm(
                         "opId": op_id,
                     }
                 )
-            elif op.get("sourceType") == "text" and float(op.get("fontSizeMm") or 0.0) < SHOP_CONSTRAINTS["channel_bender_min_letter_height_mm"]:
+            elif op.get("source", op.get("sourceType", "text")) == "text" and float(op.get("fontSizeMm", 40.0)) < SHOP_CONSTRAINTS["channel_bender_min_letter_height_mm"]:
                 if op.get("mode") == "mounted_layer":
                     issues.append(
                         {

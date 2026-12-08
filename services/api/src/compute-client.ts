@@ -1,11 +1,33 @@
-import type {
-  CadMetadata,
-  CadOp,
-  MaterialProfileDto,
-  SampleStepDto,
-  SheetExportRequest,
+import {
+  cadComputeMetadataSchema,
+  sheetComputeMetadataSchema,
+  sheetExportFormatSchema,
+  type CadMetadata,
+  type CadOp,
+  type MaterialProfileDto,
+  type SampleStepDto,
+  type SheetExportRequest,
 } from '@spc/shared';
+import { z } from 'zod';
 import { AppError } from './errors';
+
+const base64File = z.base64().min(4);
+const ingestResponseSchema = z.object({
+  sourceSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  metadata: cadComputeMetadataSchema,
+  glbBase64: base64File,
+});
+const rebuildResponseSchema = ingestResponseSchema.extend({ stepBase64: base64File });
+const sampleResponseSchema = rebuildResponseSchema.extend({ filename: z.string().min(1) });
+const sheetResponseSchema = z.object({
+  format: sheetExportFormatSchema,
+  fileBase64: base64File,
+  meta: sheetComputeMetadataSchema,
+});
+
+function invalidComputeResponse(path: string) {
+  return new AppError(502, 'compute_invalid_response', `Invalid CAD worker response for ${path}.`);
+}
 
 export interface ComputeRenderJob {
   jobId: string;
@@ -93,7 +115,25 @@ export class HttpComputeClient implements ComputeClient {
       throw new AppError(502, 'compute_error', detail);
     }
 
-    return (await res.json()) as T;
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw invalidComputeResponse(path);
+    }
+  }
+
+  private async requestValidated<S extends z.ZodType>(
+    path: string,
+    schema: S,
+    body: unknown,
+  ): Promise<z.output<S>> {
+    const raw = await this.requestJson<unknown>(path, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    const parsed = schema.safeParse(raw);
+    if (!parsed.success) throw invalidComputeResponse(path);
+    return parsed.data as z.output<S>;
   }
 
   async getMaterials(): Promise<MaterialProfileDto[]> {
@@ -107,15 +147,8 @@ export class HttpComputeClient implements ComputeClient {
   }
 
   async generateSample(sampleId: string) {
-    const res = await this.requestJson<{
-      filename: string;
-      stepBase64: string;
-      glbBase64: string;
-      sourceSha256: string;
-      metadata: CadMetadata;
-    }>('/samples/generate', {
-      method: 'POST',
-      body: JSON.stringify({ sampleId }),
+    const res = await this.requestValidated('/samples/generate', sampleResponseSchema, {
+      sampleId,
     });
     return {
       filename: res.filename,
@@ -127,13 +160,9 @@ export class HttpComputeClient implements ComputeClient {
   }
 
   async ingestStep(filename: string, step: Buffer) {
-    const res = await this.requestJson<{
-      sourceSha256: string;
-      metadata: CadMetadata;
-      glbBase64: string;
-    }>('/cad/ingest', {
-      method: 'POST',
-      body: JSON.stringify({ filename, stepBase64: step.toString('base64') }),
+    const res = await this.requestValidated('/cad/ingest', ingestResponseSchema, {
+      filename,
+      stepBase64: step.toString('base64'),
     });
     return {
       sourceSha256: res.sourceSha256,
@@ -143,15 +172,11 @@ export class HttpComputeClient implements ComputeClient {
   }
 
   async rebuildCad(sourceStep: Buffer, ops: CadOp[]) {
-    const res = await this.requestJson<{
-      sourceSha256: string;
-      metadata: CadMetadata;
-      stepBase64: string;
-      glbBase64: string;
-    }>('/cad/rebuild', {
-      method: 'POST',
-      body: JSON.stringify({ sourceStepBase64: sourceStep.toString('base64'), ops }),
+    const res = await this.requestValidated('/cad/rebuild', rebuildResponseSchema, {
+      sourceStepBase64: sourceStep.toString('base64'),
+      ops,
     });
+    if (res.metadata.appliedOpsCount !== ops.length) throw invalidComputeResponse('/cad/rebuild');
     return {
       sourceSha256: res.sourceSha256,
       metadata: res.metadata,
@@ -165,18 +190,27 @@ export class HttpComputeClient implements ComputeClient {
     appliedMaterials: Record<string, Record<string, unknown>>,
     options: SheetExportRequest,
   ) {
-    const res = await this.requestJson<{
-      format: 'dxf' | 'pdf' | 'svg';
-      fileBase64: string;
-      meta: Record<string, unknown>;
-    }>('/cad/sheet', {
-      method: 'POST',
-      body: JSON.stringify({
-        stepBase64: step.toString('base64'),
-        appliedMaterials,
-        options,
-      }),
+    const res = await this.requestValidated('/cad/sheet', sheetResponseSchema, {
+      stepBase64: step.toString('base64'),
+      appliedMaterials,
+      options,
     });
+    const { meta } = res;
+    const modelSpace = options.format === 'dxf';
+    if (
+      res.format !== options.format ||
+      meta.format !== options.format ||
+      meta.paperSize !== (modelSpace ? null : options.sheetSize) ||
+      meta.artifactKind !== (modelSpace ? 'model_space_projection' : 'scaled_drawing') ||
+      (modelSpace && meta.scaleRatio !== '1:1') ||
+      meta.sheetMode !== options.purpose ||
+      meta.projection !== options.projection ||
+      meta.revision !== options.revision ||
+      (options.title !== undefined && meta.title !== options.title) ||
+      Object.hasOwn(meta.views, 'iso') !== options.includeIsometric
+    ) {
+      throw invalidComputeResponse('/cad/sheet');
+    }
     return {
       format: res.format,
       file: Buffer.from(res.fileBase64, 'base64'),

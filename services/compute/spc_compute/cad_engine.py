@@ -22,8 +22,9 @@ from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_GTransform, BRepBuilderAPI_Transform
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
-from OCP.GeomAbs import GeomAbs_Plane
-from OCP.gp import gp_Ax1, gp_Dir, gp_GTrsf, gp_Mat, gp_Pnt, gp_Trsf, gp_Vec
+from OCP.GeomAbs import GeomAbs_BSplineSurface, GeomAbs_Plane
+from OCP.GeomLib import GeomLib_IsPlanarSurface
+from OCP.gp import gp_Ax1, gp_Ax3, gp_Dir, gp_GTrsf, gp_Mat, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.Interface import Interface_Static
 from OCP.Quantity import Quantity_Color, Quantity_TOC_RGB
@@ -36,13 +37,13 @@ from OCP.TDocStd import TDocStd_Document
 from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED, TopAbs_SHELL, TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
-from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Shape
+from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Face, TopoDS_Shape
 from OCP.BRep import BRep_Builder
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_DocumentTool
 from svgpathtools import parse_path
 import trimesh
 
-from .dfm import validate_dfm
+from .dfm import DFM_COVERAGE, validate_dfm
 from .materials import (
     DEFAULT_MATERIAL_ID,
     MATERIALS,
@@ -113,14 +114,13 @@ def _match_closest_material(r: float, g: float, b: float) -> str:
 
 def load_step_parts(step_path: Path) -> tuple[list[PartRecord], str]:
     """Load a STEP file into named solid parts (normalized to mm), returning (parts, source_units)."""
-    Interface_Static.SetCVal_s("xstep.cascade.unit", "MM")
-    source_units = "mm"
-
     # Detect original file unit via STEPControl_Reader if available
     probe = STEPControl_Reader()
+    Interface_Static.SetCVal_s("xstep.cascade.unit", "MM")
     status = probe.ReadFile(str(step_path))
     if int(status) != 1:
         raise ValueError(f"Failed to read STEP file: {step_path}")
+    source_units = "unknown"
     try:
         from OCP.TColStd import TColStd_SequenceOfAsciiString
 
@@ -128,17 +128,18 @@ def load_step_parts(step_path: Path) -> tuple[list[PartRecord], str]:
         au = TColStd_SequenceOfAsciiString()
         su = TColStd_SequenceOfAsciiString()
         probe.FileUnits(lu, au, su)
-        if lu.Length() >= 1:
-            unit_raw = str(lu.Value(1)).lower()
-            if "inch" in unit_raw or unit_raw == "in":
-                source_units = "in"
-            elif "metre" in unit_raw or "meter" in unit_raw:
-                if "milli" in unit_raw:
-                    source_units = "mm"
-                elif "centi" in unit_raw:
-                    source_units = "cm"
-                else:
-                    source_units = "m"
+        aliases = {
+            "millimetre": "mm", "centimetre": "cm", "metre": "m",
+            "micrometre": "um", "nanometre": "nm", "kilometre": "km",
+            "inch": "in", "foot": "ft", "feet": "ft", "mile": "mi",
+        }
+        source_names = {
+            lu.Value(i).ToCString().strip().lower().replace("meter", "metre")
+            for i in range(1, lu.Length() + 1)
+        }
+        units = {aliases.get(name, name) for name in source_names if name}
+        if units:
+            source_units = next(iter(units)) if len(units) == 1 else "mixed"
     except Exception:
         pass
 
@@ -258,6 +259,34 @@ def load_step_parts(step_path: Path) -> tuple[list[PartRecord], str]:
     return parts, source_units
 
 
+def _planar_face_axes(face: TopoDS_Face) -> gp_Ax3 | None:
+    adaptor = BRepAdaptor_Surface(face, True)
+    if adaptor.GetType() == GeomAbs_Plane:
+        return adaptor.Plane().Position()
+    # OCCT's general (nonuniform) transform represents even flat faces as
+    # B-splines. Recover a frame only after proving the whole surface is planar.
+    if adaptor.GetType() != GeomAbs_BSplineSurface:
+        return None
+    planar = GeomLib_IsPlanarSurface(BRep_Tool.Surface_s(face))
+    if not planar.IsPlanar():
+        return None
+    point, du, dv = gp_Pnt(), gp_Vec(), gp_Vec()
+    adaptor.D1(
+        (adaptor.FirstUParameter() + adaptor.LastUParameter()) / 2,
+        (adaptor.FirstVParameter() + adaptor.LastVParameter()) / 2,
+        point,
+        du,
+        dv,
+    )
+    cross = du.Crossed(dv)
+    if cross.SquareMagnitude() == 0:
+        return None
+    normal = planar.Plan().Axis().Direction()
+    if normal.Dot(gp_Dir(cross)) < 0:
+        normal.Reverse()
+    return gp_Ax3(point, normal, gp_Dir(du))
+
+
 def _extract_planar_faces_for_part(part: PartRecord) -> tuple[list[dict[str, Any]], list[tuple[str, TopoDS_Shape, bool]]]:
     """Return (planar_face_metadata, [(face_id_or_bucket, TopoDS_Face, is_planar), ...])."""
     planar_raw: list[tuple[tuple[float, ...], dict[str, Any], TopoDS_Shape]] = []
@@ -266,10 +295,8 @@ def _extract_planar_faces_for_part(part: PartRecord) -> tuple[list[dict[str, Any
     exp = TopExp_Explorer(part.shape, TopAbs_FACE)
     while exp.More():
         face = TopoDS.Face_s(exp.Current())
-        adaptor = BRepAdaptor_Surface(face, True)
-        if adaptor.GetType() == GeomAbs_Plane:
-            pln = adaptor.Plane()
-            ax3 = pln.Position()
+        ax3 = _planar_face_axes(face)
+        if ax3 is not None:
             n_dir = ax3.Direction()
             x_dir = ax3.XDirection()
             nx, ny, nz = float(n_dir.X()), float(n_dir.Y()), float(n_dir.Z())
@@ -347,10 +374,10 @@ def _extract_planar_faces_for_part(part: PartRecord) -> tuple[list[dict[str, Any
                 "areaMm2": round(area, 3),
                 "centroid": [round(cx, 4), round(cy, 4), round(cz, 4)],
                 "bounds2d": {
-                    "minU": round(min_u, 3),
-                    "maxU": round(max_u, 3),
-                    "minV": round(min_v, 3),
-                    "maxV": round(max_v, 3),
+                    "uMin": round(min_u, 3),
+                    "uMax": round(max_u, 3),
+                    "vMin": round(min_v, 3),
+                    "vMax": round(max_v, 3),
                     "width": round(max_u - min_u, 3),
                     "height": round(max_v - min_v, 3),
                 },
@@ -523,17 +550,6 @@ def export_parts_to_step(
         raise RuntimeError(f"Failed to write STEP file: {step_path}")
 
 
-def _plane_from_face_meta(face: dict[str, Any]) -> cq.Plane:
-    ox, oy, oz = face["origin"]
-    ux, uy, uz = face["uAxis"]
-    nx, ny, nz = face["normal"]
-    return cq.Plane(
-        origin=cq.Vector(ox, oy, oz),
-        xDir=cq.Vector(ux, uy, uz),
-        normal=cq.Vector(nx, ny, nz),
-    )
-
-
 def _rounded_rect_face(plane: cq.Plane, u: float, v: float, w: float, h: float, r: float) -> cq.Shape:
     r = min(max(0.0, r), min(w, h) * 0.49)
     wp = cq.Workplane(plane).center(u, v)
@@ -678,9 +694,17 @@ def _apply_scale_op(parts: list[PartRecord], op: dict[str, Any]) -> list[PartRec
 
     mode = op.get("mode", "uniform")
     if mode == "uniform":
-        f = max(0.01, float(op.get("factor", 1.0)))
+        f = float(op.get("factor", 1.0))
         sx = sy = sz = f
-    else:
+    elif mode == "axis":
+        sx, sy, sz = (float(op.get(key, 1.0)) for key in ("fx", "fy", "fz"))
+    elif mode == "target_dims":
+        sx, sy, sz = (
+            float(op[key]) / size if key in op else 1.0
+            for key, size in zip(("targetX", "targetY", "targetZ"), (dx, dy, dz))
+        )
+    elif mode == "dimensions":
+        # Backwards compatibility for callers of the legacy Python worker.
         t = op.get("targetDimensionsMm") or {}
         lock = bool(op.get("lockAspect", True))
         rx = float(t["x"]) / dx if t.get("x") else None
@@ -693,8 +717,13 @@ def _apply_scale_op(parts: list[PartRecord], op: dict[str, Any]) -> list[PartRec
             sx = max(0.01, rx if rx is not None else 1.0)
             sy = max(0.01, ry if ry is not None else 1.0)
             sz = max(0.01, rz if rz is not None else 1.0)
+    else:
+        raise ValueError(f"Unsupported scale mode: {mode}")
 
-    is_uniform = abs(sx - sy) < 1e-6 and abs(sy - sz) < 1e-6
+    if not all(math.isfinite(f) and f > 0 for f in (sx, sy, sz)):
+        raise ValueError("CAD scale factors must be positive finite numbers")
+
+    is_uniform = math.isclose(sx, sy, rel_tol=1e-10) and math.isclose(sy, sz, rel_tol=1e-10)
     new_parts: list[PartRecord] = []
     for p in parts:
         # Translate to origin, scale, translate back
@@ -736,30 +765,34 @@ def _compound_from_parts(parts: list[PartRecord]) -> TopoDS_Shape:
 
 
 def _find_face_in_parts(
-    parts: list[PartRecord], face_id: str
+    parts: list[PartRecord], face_id: str, part_id: str | None = None
 ) -> tuple[PartRecord, dict[str, Any]]:
     for part in parts:
+        if part_id is not None and part.part_id != part_id:
+            continue
         p_faces, _ = _extract_planar_faces_for_part(part)
         for fm in p_faces:
             if fm["faceId"] == face_id:
                 return part, fm
-    raise ValueError(f"Planar face '{face_id}' not found in current geometry")
+    scope = f" on part '{part_id}'" if part_id is not None else ""
+    raise ValueError(f"Planar face '{face_id}' not found{scope} in current geometry")
 
 
 def _apply_cutout_op(parts: list[PartRecord], op: dict[str, Any]) -> list[PartRecord]:
     face_id = op["faceId"]
-    part, fm = _find_face_in_parts(parts, face_id)
-    plane = _plane_from_face_meta(fm)
+    part, fm = _find_face_in_parts(parts, face_id, op.get("partId"))
     nx, ny, nz = fm["normal"]
 
     bmin, bmax = _bbox_of_shape(part.shape)
     part_max_dim = max(bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2], 10.0)
 
-    depth_mode = op.get("depthMode", "through_all")
-    cut_depth = part_max_dim * 2.0 + 20.0 if depth_mode == "through_all" else max(0.2, float(op.get("depthMm", 5.0)))
+    through_all = op.get("throughAll", op.get("depthMode", "through_all") == "through_all")
+    cut_depth = part_max_dim * 2.0 + 20.0 if through_all else float(op.get("depthMm", 5.0))
+    if not math.isfinite(cut_depth) or cut_depth <= 0:
+        raise ValueError("CAD cut depth must be positive and finite")
 
-    u = float(op.get("uMm", 0.0))
-    v = float(op.get("vMm", 0.0))
+    u = float(op.get("xMm", op.get("uMm", 0.0)))
+    v = float(op.get("yMm", op.get("vMm", 0.0)))
     shape_kind = op.get("shape", "circle")
 
     # Build cutter solid(s) extending slightly past +normal (0.5mm) and cut_depth along -normal
@@ -778,27 +811,27 @@ def _apply_cutout_op(parts: list[PartRecord], op: dict[str, Any]) -> list[PartRe
 
     cutter_solids: list[TopoDS_Shape] = []
     if shape_kind == "circle":
-        r = max(0.25, float(op.get("diameterMm", 10.0)) / 2.0)
+        r = float(op.get("diameterMm", 10.0)) / 2.0
         solid = cq.Workplane(start_plane).center(u, v).circle(r).extrude(-total_ext).val().wrapped
         cutter_solids.append(solid)
     elif shape_kind == "rect":
-        w = max(0.5, float(op.get("widthMm", 20.0)))
-        h = max(0.5, float(op.get("heightMm", 20.0)))
+        w = float(op.get("widthMm", 20.0))
+        h = float(op.get("heightMm", 20.0))
         solid = cq.Workplane(start_plane).center(u, v).rect(w, h).extrude(-total_ext).val().wrapped
         cutter_solids.append(solid)
     elif shape_kind in ("rounded_rect", "slot"):
-        w = max(0.5, float(op.get("widthMm", 30.0)))
-        h = max(0.5, float(op.get("heightMm", 12.0)))
+        w = float(op.get("lengthMm", op.get("widthMm", 30.0)) if shape_kind == "slot" else op.get("widthMm", 30.0))
+        h = float(op.get("heightMm", 12.0))
         cr = min(w, h) / 2.0 * 0.98 if shape_kind == "slot" else float(op.get("cornerRadiusMm", 3.0))
         face2d = _rounded_rect_face(start_plane, u, v, w, h, cr)
         solid = cq.Solid.extrudeLinear(face2d, extrude_vec).wrapped
         cutter_solids.append(solid)
     elif shape_kind == "hole_pattern":
-        r = max(0.25, float(op.get("diameterMm", 6.0)) / 2.0)
+        r = float(op.get("diameterMm", 6.0)) / 2.0
         rows = max(1, int(op.get("rows", 2)))
         cols = max(1, int(op.get("cols", 2)))
-        sx = float(op.get("spacingXMm", 40.0))
-        sy = float(op.get("spacingYMm", 40.0))
+        sx = float(op.get("pitchXMm", op.get("spacingXMm", 40.0)))
+        sy = float(op.get("pitchYMm", op.get("spacingYMm", 40.0)))
         wp = cq.Workplane(start_plane)
         pts = [
             (
@@ -854,17 +887,25 @@ def _apply_artwork_op(
     uv_decals: list[dict[str, Any]],
 ) -> list[PartRecord]:
     face_id = op["faceId"]
-    part, fm = _find_face_in_parts(parts, face_id)
+    part, fm = _find_face_in_parts(parts, face_id, op.get("partId"))
     mode = op.get("mode", "emboss")
+    source_type = op.get("source", op.get("sourceType", "text"))
+    u = float(op.get("xMm", op.get("uMm", 0.0)))
+    v = float(op.get("yMm", op.get("vMm", 0.0)))
+    font_size = float(op.get("fontSizeMm", 40.0))
     if mode == "uv_decal":
         uv_decals.append(
             {
-                "opId": op.get("id"),
+                "opId": op.get("id") or f"uv_decal_{len(uv_decals) + 1}",
+                "partId": part.part_id,
                 "faceId": face_id,
-                "sourceType": op.get("sourceType"),
+                "source": source_type,
                 "text": op.get("text"),
-                "uMm": op.get("uMm", 0.0),
-                "vMm": op.get("vMm", 0.0),
+                "xMm": u,
+                "yMm": v,
+                "fontSizeMm": font_size,
+                "materialId": op.get("materialId") or part.material_id,
+                **({"customHex": op["customHex"]} if op.get("customHex") else {}),
             }
         )
         return parts
@@ -873,10 +914,8 @@ def _apply_artwork_op(
     ox, oy, oz = fm["origin"]
     ux, uy, uz = fm["uAxis"]
     vx, vy, vz = fm["vAxis"]
-    u = float(op.get("uMm", 0.0))
-    v = float(op.get("vMm", 0.0))
     rot_deg = float(op.get("rotationDeg", 0.0))
-    depth = max(0.2, float(op.get("depthMm", 3.0)))
+    depth = float(op.get("depthMm", 3.0))
     standoff = max(0.0, float(op.get("standoffMm", 0.0)))
 
     # Anchor plane based on mode:
@@ -901,11 +940,9 @@ def _apply_artwork_op(
         normal=cq.Vector(nx, ny, nz),
     )
 
-    source_type = op.get("sourceType", "text")
     artwork_solids: list[TopoDS_Shape] = []
     if source_type == "text":
         text_val = (op.get("text") or "SPACECRAFTER").strip() or "SPC"
-        font_size = max(2.0, float(op.get("fontSizeMm", 24.0)))
         font_path = DEFAULT_FONT_PATH if os.path.exists(DEFAULT_FONT_PATH) else "Arial"
         text_wp = (
             cq.Workplane(work_plane)
@@ -928,7 +965,7 @@ def _apply_artwork_op(
             artwork_solids.append(_rotate_shape_around_axis(sol.wrapped, rot_origin, (nx, ny, nz), rot_deg))
     elif source_type == "svg":
         svg_str = op.get("svgContent") or ""
-        target_w = max(2.0, float(op.get("targetWidthMm", 80.0)))
+        target_w = float(op.get("widthMm", op.get("targetWidthMm", 80.0)))
         polys = _svg_to_shapely_polygons(svg_str, target_width_mm=target_w)
         ext_vec = cq.Vector(nx * ext_dist, ny * ext_dist, nz * ext_dist)
         for poly in polys:
@@ -1045,13 +1082,21 @@ def build_metadata_and_glb(
     dfm_issues = validate_dfm(
         bbox_size=size,
         parts=parts_meta,
-        planar_faces=planar_faces_all,
         ops=ops,
         applied_materials=applied_materials,
     )
 
     return {
+        "contractVersion": 1,
         "sourceUnits": source_units,
+        "units": "mm",
+        "warnings": (
+            ["STEP source units could not be identified. Confirm model dimensions before use."]
+            if source_units == "unknown"
+            else ["STEP declares multiple source length units. Confirm model dimensions before use."]
+            if source_units == "mixed"
+            else []
+        ),
         "bbox": {
             "min": [round(bmin[0], 3), round(bmin[1], 3), round(bmin[2], 3)],
             "max": [round(bmax[0], 3), round(bmax[1], 3), round(bmax[2], 3)],
@@ -1072,6 +1117,7 @@ def build_metadata_and_glb(
         },
         "uvDecals": uv_decals or [],
         "dfmIssues": dfm_issues,
+        "dfmCoverage": DFM_COVERAGE,
         "appliedOpsCount": len(ops),
     }
 

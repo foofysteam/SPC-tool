@@ -31,6 +31,11 @@ def test_dxf_export_true_one_to_one_scale_and_layers(tmp_path: Path) -> None:
     assert meta["scaleRatio"] == "1:1"
     assert meta["units"] == "mm"
     assert meta["bboxMm"] == [600.0, 12.0, 220.0]
+    assert meta["paperSize"] is None
+    assert meta["artifactKind"] == "model_space_projection"
+    assert meta["sheetMode"] == "fabrication"
+    assert meta["title"] == "Lobby Sign Backplate"
+    assert meta["revision"] == "B"
 
     doc = ezdxf.readfile(str(dxf_path))
     assert doc.header["$INSUNITS"] == 4
@@ -40,6 +45,9 @@ def test_dxf_export_true_one_to_one_scale_and_layers(tmp_path: Path) -> None:
     assert {"OUTLINE", "HIDDEN", "CENTERLINE", "DIMENSIONS", "TITLE_BLOCK", "ANNOTATIONS"}.issubset(layer_names)
 
     msp = doc.modelspace()
+    labels = [e.dxf.text for e in msp if e.dxftype() == "TEXT"]
+    assert any("1:1 MODEL-SPACE PROJECTION, NOT CNC CUT PATHS" in label for label in labels)
+    assert any("REV: B" in label for label in labels)
     dims = [e for e in msp if e.dxftype() == "DIMENSION"]
     assert len(dims) >= 3
 
@@ -78,7 +86,9 @@ def test_svg_and_pdf_permit_sheet_exports(tmp_path: Path) -> None:
         output_path=svg_path,
     )
     svg_text = svg_path.read_text(encoding="utf-8")
-    assert "PERMIT SET" in svg_text
+    assert "PERMIT DRAFT" in svg_text
+    assert "Verify jurisdiction, elevation, attachment and specifications." in svg_text
+    assert "compliant" not in svg_text
     assert "FRONT ELEVATION" in svg_text
     assert "TOP PLAN" in svg_text
     assert "RIGHT SIDE" in svg_text

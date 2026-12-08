@@ -41,6 +41,7 @@ PAPER_SIZES_MM: dict[str, tuple[float, float]] = {
 }
 
 STANDARD_SCALES = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 50.0, 100.0]
+PAGE_VIEW_GAP_MM = 22.0
 
 
 @dataclass
@@ -200,10 +201,30 @@ def _pick_sheet_scale(
     side: ProjectedView,
     draw_w_mm: float,
     draw_h_mm: float,
+    iso: ProjectedView | None,
+    projection: str,
 ) -> float:
     total_model_w = front.width + side.width + max(60.0, 0.25 * max(front.width, side.width, 10.0))
     total_model_h = front.height + top.height + max(60.0, 0.25 * max(front.height, top.height, 10.0))
     needed_scale = max(total_model_w / max(draw_w_mm * 0.72, 1.0), total_model_h / max(draw_h_mm * 0.72, 1.0))
+    if iso is not None:
+        # Reserve the space the isometric actually occupies in the page layout.
+        # Sheet views must all use the scale printed in the title block.
+        gap = PAGE_VIEW_GAP_MM
+        available_w = draw_w_mm - 18.0
+        available_h = draw_h_mm - 20.0
+        if projection == "first_angle":
+            needed_scale = max(
+                needed_scale,
+                (side.width + front.width + iso.width) / (available_w - 2 * gap),
+                iso.height / available_h,
+            )
+        else:
+            needed_scale = max(
+                needed_scale,
+                (front.width + max(side.width, iso.width)) / (available_w - gap),
+                (front.height + max(top.height, iso.height)) / (available_h - gap),
+            )
     for s in STANDARD_SCALES:
         if s >= needed_scale:
             return s
@@ -219,6 +240,32 @@ def _compute_3d_bbox(shape: TopoDS_Shape) -> tuple[float, float, float]:
     return (float(xmax - xmin), float(ymax - ymin), float(zmax - zmin))
 
 
+def _sheet_contract(
+    fmt: str, options: dict[str, Any]
+) -> tuple[str | None, str, str, str, str]:
+    # Canonical API fields win; retain the aliases for existing direct worker callers.
+    paper = options.get("sheetSize", options.get("paperSize", "A3"))
+    mode = options.get("purpose", options.get("sheetMode", "fabrication" if fmt == "dxf" else "permit"))
+    projection = options.get("projection", "third_angle")
+    if paper not in PAPER_SIZES_MM or mode not in ("permit", "fabrication") or projection not in ("third_angle", "first_angle"):
+        raise ValueError("Invalid sheet size, purpose, or projection")
+    title = str(options.get("title") or ("SpaceCrafter Orthographic Sheet" if fmt == "dxf" else "Signage Assembly"))
+    revision = str(options.get("revision") or "A")
+    return (None if fmt == "dxf" else paper), mode, projection, title, revision
+
+
+def _mode_label(mode: str) -> str:
+    return "PERMIT DRAFT" if mode == "permit" else "FABRICATION HANDOFF"
+
+
+def _drawing_notes(mode: str, area_m2: float, options: dict[str, Any]) -> str:
+    if mode == "permit":
+        elevation = options.get("elevationAboveGradeMm")
+        elev_note = "" if elevation is None else f" Elevation: {float(elevation):.0f} mm."
+        return f"Sign area: {area_m2:.3f} m².{elev_note} Verify jurisdiction, elevation, attachment and specifications."
+    return "Drawing for shop review. Verify material, tolerances and fabrication details before production."
+
+
 def export_sheet_dxf(
     shape: TopoDS_Shape,
     parts: list[PartRecord],
@@ -229,8 +276,7 @@ def export_sheet_dxf(
     """Export true 1:1 mm orthographic DXF with real layers, DIMENSION entities, and title block."""
     include_hidden = bool(options.get("includeHiddenLines", True))
     include_iso = bool(options.get("includeIsometric", True))
-    projection = options.get("projection", "third_angle")
-    sheet_mode = options.get("sheetMode", "fabrication")
+    paper_key, sheet_mode, projection, title, rev = _sheet_contract("dxf", options)
 
     views = _compute_views(shape, include_iso=include_iso)
     front, top, side = views["front"], views["top"], views["side"]
@@ -257,7 +303,7 @@ def export_sheet_dxf(
         front_pos = (side.width + gap, top.height + gap)
         top_pos = (side.width + gap, 0.0)
         side_pos = (0.0, top.height + gap)
-        iso_pos = (0.0, 0.0)
+        iso_pos = (front_pos[0] + front.width + gap, 0.0)
     else:
         # 3rd-angle: Front bottom-left, Top above Front, Right Side right of Front
         front_pos = (0.0, 0.0)
@@ -340,7 +386,7 @@ def export_sheet_dxf(
 
     # Sheet border & title block around the 1:1 views in TITLE_BLOCK layer
     total_w = max(front_pos[0] + front.width, side_pos[0] + side.width, iso_pos[0] + (views["iso"].width if "iso" in views else 0.0))
-    total_h = max(top_pos[1] + top.height, front_pos[1] + front.height, iso_pos[1] + (views["iso"].height if "iso" in views else 0.0))
+    total_h = max(top_pos[1] + top.height, front_pos[1] + front.height, side_pos[1] + side.height, iso_pos[1] + (views["iso"].height if "iso" in views else 0.0))
     margin = max(40.0, gap)
     tb_h = max(55.0, total_h * 0.18)
     bx0, by0 = -margin, -margin - tb_h
@@ -356,11 +402,10 @@ def export_sheet_dxf(
         [(tx0, by0), (bx1, by0), (bx1, by0 + tb_h), (tx0, by0 + tb_h), (tx0, by0)],
         dxfattribs={"layer": "TITLE_BLOCK"},
     )
-    title = str(options.get("title") or "SpaceCrafter Orthographic Sheet")
     project_name = str(options.get("projectName") or "SpaceCrafter Project")
     dwg_no = str(options.get("drawingNumber") or "SPC-001")
-    rev = str(options.get("revision") or "A")
-    mode_lbl = "PERMIT SET (1:1 MODEL)" if sheet_mode == "permit" else "FABRICATION SET (1:1 CUT)"
+    mode_lbl = _mode_label(sheet_mode)
+    proj_lbl = "3RD ANGLE PROJECTION" if projection == "third_angle" else "1ST ANGLE PROJECTION"
     th = max(3.5, tb_h * 0.14)
     msp.add_text(
         f"SPACECRAFTER STUDIO  |  {mode_lbl}",
@@ -377,13 +422,25 @@ def export_sheet_dxf(
         height=th * 0.8,
         dxfattribs={"layer": "TITLE_BLOCK", "insert": (tx0 + 6.0, by0 + tb_h - th * 5.0)},
     )
+    msp.add_text(
+        f"{proj_lbl} | 1:1 MODEL-SPACE PROJECTION, NOT CNC CUT PATHS",
+        height=th * 0.65,
+        dxfattribs={"layer": "TITLE_BLOCK", "insert": (tx0 + 6.0, by0 + tb_h - th * 6.25)},
+    )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.saveas(str(output_path))
     return {
+        "contractVersion": 1,
         "format": "dxf",
         "scaleRatio": "1:1",
         "units": "mm",
+        "paperSize": paper_key,
+        "sheetMode": sheet_mode,
+        "projection": projection,
+        "title": title,
+        "revision": rev,
+        "artifactKind": "model_space_projection",
         "bboxMm": [round(dx, 3), round(dy, 3), round(dz, 3)],
         "views": {
             k: {"widthMm": round(v.width, 3), "heightMm": round(v.height, 3)}
@@ -398,10 +455,8 @@ def _build_sheet_svg_and_meta(
     options: dict[str, Any],
     applied_materials: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    paper_key = str(options.get("paperSize") or "A3")
-    page_w, page_h = PAPER_SIZES_MM.get(paper_key, PAPER_SIZES_MM["A3"])
-    sheet_mode = str(options.get("sheetMode") or "permit")
-    projection = str(options.get("projection") or "third_angle")
+    paper_key, sheet_mode, projection, title, rev = _sheet_contract("svg", options)
+    page_w, page_h = PAPER_SIZES_MM[paper_key]
     include_hidden = bool(options.get("includeHiddenLines", True))
     include_iso = bool(options.get("includeIsometric", True))
 
@@ -416,13 +471,13 @@ def _build_sheet_svg_and_meta(
     draw_w = page_w - 2 * margin - 8.0
     draw_h = page_h - 2 * margin - title_block_h - 10.0
 
-    scale = _pick_sheet_scale(front, top, side, draw_w, draw_h)
+    scale = _pick_sheet_scale(front, top, side, draw_w, draw_h, views.get("iso"), projection)
     inv_s = 1.0 / scale
 
     fw, fh = front.width * inv_s, front.height * inv_s
     tw, th = top.width * inv_s, top.height * inv_s
     sw, sh = side.width * inv_s, side.height * inv_s
-    view_gap = 22.0
+    view_gap = PAGE_VIEW_GAP_MM
 
     if projection == "first_angle":
         # 1st-angle: Front top-left/mid, Top below Front, Side left of Front
@@ -570,17 +625,7 @@ def _build_sheet_svg_and_meta(
 
     area_m2 = (dx * dz) / 1_000_000.0
     area_sqft = area_m2 * 10.7639
-    elev_mm = options.get("elevationAboveGradeMm")
-    if sheet_mode == "permit":
-        note_line = f"PERMIT NOTES: Sign area {area_m2:.3f} m² ({area_sqft:.2f} sq ft). "
-        if elev_mm is not None:
-            note_line += f"Elevation above grade: {float(elev_mm):.0f} mm. "
-        note_line += "UL 48 / NEC 600 compliant electrical disconnect; verify substrate wind load."
-    else:
-        note_line = (
-            "FAB NOTES: True 1:1 CAD geometry. Deburr cut edges; "
-            "oven-cure powder coat / PU paint strictly before acrylic & LED assembly."
-        )
+    note_line = _drawing_notes(sheet_mode, area_m2, options)
     if options.get("notes"):
         note_line = f"{note_line} {options['notes']}"
     svg_parts.append(
@@ -615,13 +660,11 @@ def _build_sheet_svg_and_meta(
     )
 
     # Column 3: SpaceCrafter Title Block
-    title = str(options.get("title") or "Signage Assembly")
     project_name = str(options.get("projectName") or "SpaceCrafter Project")
     dwg_no = str(options.get("drawingNumber") or "SPC-001")
-    rev = str(options.get("revision") or "A")
     author = str(options.get("author") or "SpaceCrafter Studio")
     today_str = datetime.date.today().isoformat()
-    mode_badge = "PERMIT SET" if sheet_mode == "permit" else "FABRICATION SET"
+    mode_badge = _mode_label(sheet_mode)
 
     svg_parts.append(
         f'<text x="{col3_x + 4:.2f}" y="{tb_y_top + 6:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="3.6" font-weight="700" fill="#0f172a">SPACECRAFTER STUDIO</text>'
@@ -649,12 +692,16 @@ def _build_sheet_svg_and_meta(
     svg_str = "\n".join(svg_parts)
 
     meta = {
+        "contractVersion": 1,
         "format": "svg",
         "scaleRatio": f"1:{scale:g}",
         "units": "mm",
         "paperSize": paper_key,
         "sheetMode": sheet_mode,
         "projection": projection,
+        "title": title,
+        "revision": rev,
+        "artifactKind": "scaled_drawing",
         "bboxMm": [round(dx, 3), round(dy, 3), round(dz, 3)],
         "views": {
             k: {"widthMm": round(v.width, 3), "heightMm": round(v.height, 3)}
@@ -686,10 +733,8 @@ def export_sheet_pdf(
     applied_materials: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Export true vector PDF engineering sheet using ReportLab."""
-    paper_key = str(options.get("paperSize") or "A3")
-    page_w, page_h = PAPER_SIZES_MM.get(paper_key, PAPER_SIZES_MM["A3"])
-    sheet_mode = str(options.get("sheetMode") or "permit")
-    projection = str(options.get("projection") or "third_angle")
+    paper_key, sheet_mode, projection, title, rev = _sheet_contract("pdf", options)
+    page_w, page_h = PAPER_SIZES_MM[paper_key]
     include_hidden = bool(options.get("includeHiddenLines", True))
     include_iso = bool(options.get("includeIsometric", True))
 
@@ -704,13 +749,13 @@ def export_sheet_pdf(
     draw_w = page_w - 2 * margin - 8.0
     draw_h = page_h - 2 * margin - title_block_h - 10.0
 
-    scale = _pick_sheet_scale(front, top, side, draw_w, draw_h)
+    scale = _pick_sheet_scale(front, top, side, draw_w, draw_h, views.get("iso"), projection)
     inv_s = 1.0 / scale
 
     fw, fh = front.width * inv_s, front.height * inv_s
     tw, th = top.width * inv_s, top.height * inv_s
     sw, _sh = side.width * inv_s, side.height * inv_s
-    view_gap = 22.0
+    view_gap = PAGE_VIEW_GAP_MM
 
     if projection == "first_angle":
         side_ox = draw_x0 + 18.0
@@ -733,7 +778,7 @@ def export_sheet_pdf(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     c = rl_canvas.Canvas(str(output_path), pagesize=(page_w * RL_MM, page_h * RL_MM))
-    c.setTitle(str(options.get("title") or "SpaceCrafter Sheet"))
+    c.setTitle(title)
 
     # Borders
     c.setStrokeColor(HexColor("#111827"))
@@ -846,14 +891,7 @@ def export_sheet_pdf(
 
     area_m2 = (dx * dz) / 1_000_000.0
     area_sqft = area_m2 * 10.7639
-    elev_mm = options.get("elevationAboveGradeMm")
-    if sheet_mode == "permit":
-        note = f"PERMIT NOTES: Sign area {area_m2:.3f} m2 ({area_sqft:.2f} sq ft)."
-        if elev_mm is not None:
-            note += f" Elev: {float(elev_mm):.0f} mm."
-        note += " UL 48 / NEC 600 compliant."
-    else:
-        note = "FAB NOTES: True 1:1 CAD. Oven-cure paint/powder coat before acrylic/LED assembly."
+    note = _drawing_notes(sheet_mode, area_m2, options)
     c.setFont("Helvetica", 6.2)
     c.drawString((tb_x0 + 3) * RL_MM, (tb_y0 + 3.5) * RL_MM, note[:108])
 
@@ -867,13 +905,11 @@ def export_sheet_pdf(
     c.drawString(c2x * RL_MM, (tb_y0 + 16) * RL_MM, f"FACE AREA: {area_m2:.3f} m2 ({area_sqft:.2f} ft2)")
     c.drawString(c2x * RL_MM, (tb_y0 + 11) * RL_MM, f"UNITS: MILLIMETERS | SHEET: {paper_key}")
 
-    title = str(options.get("title") or "Signage Assembly")
     project_name = str(options.get("projectName") or "SpaceCrafter Project")
     dwg_no = str(options.get("drawingNumber") or "SPC-001")
-    rev = str(options.get("revision") or "A")
     author = str(options.get("author") or "SpaceCrafter Studio")
     today_str = datetime.date.today().isoformat()
-    mode_badge = "PERMIT SET" if sheet_mode == "permit" else "FABRICATION SET"
+    mode_badge = _mode_label(sheet_mode)
 
     c.setFillColor(HexColor("#0f172a"))
     c.setFont("Helvetica-Bold", 9.5)
