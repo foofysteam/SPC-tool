@@ -29,14 +29,6 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install Python PDF compute worker dependencies
-        run: python3 -m pip install -e "./services/compute[dev]"
-      - name: Test Python PDF compute worker
-        working-directory: services/compute
-        run: pytest -v
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
       - run: pnpm typecheck
@@ -67,3 +59,23 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @spc/desktop build
       - run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  compute:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender and OpenCascade / Font system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender fonts-dejavu-core libgl1 libglu1-mesa libxrender1 libxi6 libxkbcommon0 libegl1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: services/compute/pyproject.toml
+      - name: Install Python compute dependencies
+        working-directory: services/compute
+        run: pip install -e ".[dev]"
+      - name: Run PDF, CAD, 2D sheet, and Cycles render tests
+        working-directory: services/compute
+        run: pytest -v

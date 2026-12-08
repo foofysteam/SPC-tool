@@ -1,18 +1,37 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type ChangeEvent } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ChangeEvent,
+  type ReactNode,
+} from 'react';
 import {
   filterCompatibleOptions,
+  hasPermission,
   type AssetDto,
   type AssetKind,
+  type CadExportDto,
+  type CadOp,
+  type CadSessionDto,
   type ConceptDto,
   type DfmReport,
   type KbCatalogData,
+  type MaterialProfileDto,
   type ModelProviderInfo,
   type ProjectDto,
+  type RenderJobDto,
+  type RenderJobRequest,
+  type SampleStepDto,
+  type SheetExportRequest,
   type ShopProcessId,
 } from '@spc/shared';
 import {
   ApiRequestError,
   assetsApi,
+  cadApi,
   conceptsApi,
   dfmApi,
   kbApi,
@@ -24,7 +43,128 @@ import { PdfIngestPanel } from '../components/PdfIngestPanel';
 import { ScaleCalibrator } from '../components/ScaleCalibrator';
 import { ViewportBoundary } from '../components/ViewportBoundary';
 
+import type { CameraPreset } from '../components/Viewport';
+import { OpsPanel } from '../components/studio/OpsPanel';
+import { MaterialsPanel } from '../components/studio/MaterialsPanel';
+import { SheetExporterPanel } from '../components/studio/SheetExporterPanel';
+import { RenderQueuePanel } from '../components/studio/RenderQueuePanel';
+
 const Viewport = lazy(() => import('../components/Viewport'));
+
+export type WorkspaceMode = 'concepts' | 'cad';
+
+export interface WorkspaceViewProps {
+  project: ProjectDto | null;
+  projectNavigation?: ReactNode;
+}
+
+export function WorkspaceScreen() {
+  const user = useAuth((s) => s.user)!;
+  const authed = useAuth((s) => s.authed);
+  const logout = useAuth((s) => s.logout);
+  const [mode, setMode] = useState<WorkspaceMode>('concepts');
+  const [projects, setProjects] = useState<ProjectDto[] | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [projectError, setProjectError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    authed((token) => projectsApi.list(token))
+      .then(({ projects }) => {
+        if (active) setProjects(projects);
+      })
+      .catch((e: unknown) => {
+        if (active) {
+          setProjectError(e instanceof Error ? e.message : 'Failed to load projects');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [authed]);
+
+  const project = projects?.find((p) => p.id === selectedProjectId) ?? projects?.[0] ?? null;
+  const projectNavigation = (
+    <div>
+      <h2>Projects</h2>
+      {projectError ? (
+        <p className="error small" role="alert">
+          {projectError}
+        </p>
+      ) : !projects ? (
+        <p className="muted small">Loading projects…</p>
+      ) : projects.length === 0 ? (
+        <p className="muted small">No projects assigned yet.</p>
+      ) : (
+        <ul>
+          {projects.map((p) => (
+            <li key={p.id}>
+              <button
+                type="button"
+                className={p.id === project?.id ? 'item active' : 'item'}
+                aria-current={p.id === project?.id ? 'true' : undefined}
+                onClick={() => setSelectedProjectId(p.id)}
+              >
+                {p.name}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+  const workspaceClass =
+    mode === 'concepts'
+      ? `concepts-workspace${project ? ' has-project' : ''}`
+      : `cad-workspace${project ? ' with-studio' : ''}`;
+
+  return (
+    <div className={`workspace ${workspaceClass}`}>
+      <header className="topbar">
+        <strong>SpaceCrafter Studio</strong>
+        {project && <span className="muted small">/ {project.name}</span>}
+        <div className="workspace-modes" role="group" aria-label="Workspace mode">
+          <button
+            type="button"
+            className="btn ghost"
+            aria-pressed={mode === 'concepts'}
+            onClick={() => setMode('concepts')}
+          >
+            Concepts
+          </button>
+          <button
+            type="button"
+            className="btn ghost"
+            aria-pressed={mode === 'cad'}
+            onClick={() => setMode('cad')}
+          >
+            CAD
+          </button>
+        </div>
+        <span className="spacer" />
+        <span className="muted">
+          {user.name} <span className="badge">{user.role}</span>
+        </span>
+        <button className="btn ghost" onClick={() => void logout()}>
+          Sign out
+        </button>
+      </header>
+      {mode === 'concepts' ? (
+        <ConceptWorkspaceView
+          key={project?.id}
+          project={project}
+          projectNavigation={projectNavigation}
+        />
+      ) : (
+        <CadWorkspaceView
+          key={project?.id}
+          project={project}
+          projectNavigation={projectNavigation}
+        />
+      )}
+    </div>
+  );
+}
 
 type CenterTab = 'concepts' | 'viewport' | 'calibrator' | 'pdf';
 
@@ -50,13 +190,10 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
-export function WorkspaceScreen() {
-  const user = useAuth((s) => s.user)!;
+export function ConceptWorkspaceView({ project, projectNavigation }: WorkspaceViewProps) {
+  const role = useAuth((s) => s.user?.role);
+  const projectId = project?.id;
   const authed = useAuth((s) => s.authed);
-  const logout = useAuth((s) => s.logout);
-
-  const [projects, setProjects] = useState<ProjectDto[] | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
   const [kb, setKb] = useState<KbCatalogData | null>(null);
   const [providers, setProviders] = useState<ModelProviderInfo[]>([]);
   const [assets, setAssets] = useState<AssetDto[]>([]);
@@ -102,53 +239,46 @@ export function WorkspaceScreen() {
   const [aspectRatio, setAspectRatio] = useState<'16:9' | '4:3' | '1:1'>('16:9');
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  // Initial load: projects + KB + optional model provider status
   useEffect(() => {
-    authed(async (token) => {
-      const [pRes, kRes] = await Promise.all([projectsApi.list(token), kbApi.get(token)]);
-      setProjects(pRes.projects);
-      setKb(kRes.kb.catalog);
-      if (pRes.projects.length > 0 && !selected) {
-        setSelected(pRes.projects[0]!.id);
-      }
-      if (user.role !== 'client') {
-        try {
-          const mRes = await modelsApi.status(token);
-          setProviders(mRes.providers);
-        } catch {
-          // ignore if unauthorized
-        }
-      }
-    }).catch((e: unknown) => setError(e instanceof Error ? e.message : 'Failed to load workspace'));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authed]);
+    authed((token) => kbApi.get(token))
+      .then(({ kb }) => setKb(kb.catalog))
+      .catch((e: unknown) =>
+        setError(e instanceof Error ? e.message : 'Failed to load shop knowledge base'),
+      );
 
-  const loadProjectData = useCallback(
-    async (projectId: string) => {
-      try {
-        const [aRes, cRes] = await authed((token) =>
-          Promise.all([assetsApi.list(token, projectId), conceptsApi.list(token, projectId)]),
-        );
-        setAssets(aRes.assets);
-        setConcepts(cRes.concepts);
-        const site = aRes.assets.find((a) => a.kind === 'site_photo');
-        setActiveSitePhotoId((prev) =>
-          prev && aRes.assets.some((a) => a.id === prev) ? prev : (site?.id ?? null),
-        );
-        const pdf = aRes.assets.find((a) => a.kind === 'brand_pdf');
-        setActivePdfId((prev) =>
-          prev && aRes.assets.some((a) => a.id === prev) ? prev : (pdf?.id ?? null),
-        );
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'Failed to load project assets');
-      }
-    },
-    [authed],
-  );
+    if (role !== 'client') {
+      authed((token) => modelsApi.status(token))
+        .then(({ providers }) => setProviders(providers))
+        .catch(() => {
+          // Model provider status is optional.
+        });
+    }
+  }, [authed, role]);
+
+  const loadProjectData = useCallback(async () => {
+    if (!projectId) return;
+    try {
+      const [aRes, cRes] = await authed((token) =>
+        Promise.all([assetsApi.list(token, projectId), conceptsApi.list(token, projectId)]),
+      );
+      setAssets(aRes.assets);
+      setConcepts(cRes.concepts);
+      const site = aRes.assets.find((a) => a.kind === 'site_photo');
+      setActiveSitePhotoId((prev) =>
+        prev && aRes.assets.some((a) => a.id === prev) ? prev : (site?.id ?? null),
+      );
+      const pdf = aRes.assets.find((a) => a.kind === 'brand_pdf');
+      setActivePdfId((prev) =>
+        prev && aRes.assets.some((a) => a.id === prev) ? prev : (pdf?.id ?? null),
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load project assets');
+    }
+  }, [authed, projectId]);
 
   useEffect(() => {
-    if (selected) void loadProjectData(selected);
-  }, [selected, loadProjectData]);
+    void loadProjectData();
+  }, [loadProjectData]);
 
   // Preventatively filter materials/finishes/LEDs by indoor/outdoor & archetype
   const compatible = useMemo(() => {
@@ -167,7 +297,6 @@ export function WorkspaceScreen() {
     }
   }, [compatible, materialId, finishId]);
 
-  const project = projects?.find((p) => p.id === selected) ?? null;
   const activeSitePhoto = assets.find((a) => a.id === activeSitePhotoId) ?? null;
   const activePdf = assets.find((a) => a.id === activePdfId) ?? null;
   const selectedMaterial = kb?.materials.find((m) => m.id === materialId);
@@ -177,20 +306,20 @@ export function WorkspaceScreen() {
   async function handleUpload(kind: AssetKind, e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || !selected) return;
+    if (!file || !projectId) return;
     setError(null);
     setBusyAction(`upload-${kind}`);
     try {
       const dataBase64 = await fileToBase64(file);
       const res = await authed((token) =>
-        assetsApi.uploadDirect(token, selected, {
+        assetsApi.uploadDirect(token, projectId, {
           kind,
           filename: file.name,
           mimeType: file.type || (kind === 'brand_pdf' ? 'application/pdf' : 'image/png'),
           dataBase64,
         }),
       );
-      await loadProjectData(selected);
+      await loadProjectData();
       if (kind === 'site_photo') {
         setActiveSitePhotoId(res.asset.id);
         setCenterTab('calibrator');
@@ -210,18 +339,18 @@ export function WorkspaceScreen() {
   }
 
   async function handleCalibrate(input: Parameters<typeof assetsApi.calibrate>[3]) {
-    if (!selected || !activeSitePhoto) return;
+    if (!projectId || !activeSitePhoto) return;
     setError(null);
     setBusyAction('calibrate');
     try {
       const res = await authed((token) =>
-        assetsApi.calibrate(token, selected, activeSitePhoto.id, input),
+        assetsApi.calibrate(token, projectId, activeSitePhoto.id, input),
       );
       if (res.calibration.targetArtifactMm) {
         setWidthMm(res.calibration.targetArtifactMm.widthMm);
         setHeightMm(res.calibration.targetArtifactMm.heightMm);
       }
-      await loadProjectData(selected);
+      await loadProjectData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Calibration failed');
     } finally {
@@ -230,18 +359,18 @@ export function WorkspaceScreen() {
   }
 
   async function handleIngestPdf(assetId: string, pages?: number[]) {
-    if (!selected) return;
+    if (!projectId) return;
     setError(null);
     setBusyAction('ingest-pdf');
     try {
       const res = await authed((token) =>
-        assetsApi.ingestPdf(token, selected, assetId, {
+        assetsApi.ingestPdf(token, projectId, assetId, {
           selectedPages: pages,
           synthesizeBrief: true,
         }),
       );
       setSelectedPdfPages(res.pdf.selectedPages);
-      await loadProjectData(selected);
+      await loadProjectData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'PDF ingestion failed');
     } finally {
@@ -250,12 +379,12 @@ export function WorkspaceScreen() {
   }
 
   async function handleValidateDfm() {
-    if (!selected) return;
+    if (!projectId) return;
     setError(null);
     setBusyAction('dfm');
     try {
       const res = await authed((token) =>
-        dfmApi.validate(token, selected, {
+        dfmApi.validate(token, projectId, {
           archetypeId,
           environment,
           dimensionsMm: { width: widthMm, height: heightMm, depth: depthMm },
@@ -277,13 +406,13 @@ export function WorkspaceScreen() {
   }
 
   async function handleGenerate(compileOnly: boolean) {
-    if (!selected) return;
+    if (!projectId) return;
     setError(null);
     setMissingKeyWarning(null);
     setBusyAction(compileOnly ? 'compile' : 'generate');
     try {
       const res = await authed((token) =>
-        conceptsApi.generate(token, selected, {
+        conceptsApi.generate(token, projectId, {
           prompt,
           archetypeId,
           environment,
@@ -331,9 +460,9 @@ export function WorkspaceScreen() {
   }
 
   return (
-    <div className="workspace studio-grid">
-      <header className="topbar">
-        <strong>SpaceCrafter Studio</strong>
+    <>
+      <aside className="sidebar" aria-label="Projects and references">
+        {projectNavigation}
         {providers.length > 0 && (
           <div className="provider-strip" aria-label="Model providers">
             {providers.map((p) => (
@@ -347,31 +476,11 @@ export function WorkspaceScreen() {
             ))}
           </div>
         )}
-        <span className="spacer" />
-        <span className="muted">
-          {user.name} <span className="badge">{user.role}</span>
-        </span>
-        <button className="btn ghost" onClick={() => void logout()}>
-          Sign out
-        </button>
-      </header>
-
-      {/* LEFT SIDEBAR: Projects & Private Asset Vault */}
-      <aside className="sidebar" aria-label="Projects">
-        <h2>Projects</h2>
-        {projects?.length === 0 && <p className="muted small">No projects assigned yet.</p>}
-        <ul>
-          {projects?.map((p) => (
-            <li key={p.id}>
-              <button
-                className={p.id === selected ? 'item active' : 'item'}
-                onClick={() => setSelected(p.id)}
-              >
-                {p.name}
-              </button>
-            </li>
-          ))}
-        </ul>
+        {!project && error && (
+          <p className="error small" role="alert">
+            {error}
+          </p>
+        )}
 
         {project && (
           <div className="vault-section">
@@ -501,7 +610,7 @@ export function WorkspaceScreen() {
           <>
             <ViewportBoundary>
               <Suspense fallback={null}>
-                <Viewport />
+                <Viewport mode="concept" />
               </Suspense>
             </ViewportBoundary>
             <div className="empty">
@@ -572,6 +681,7 @@ export function WorkspaceScreen() {
                   <ViewportBoundary>
                     <Suspense fallback={null}>
                       <Viewport
+                        mode="concept"
                         widthMm={widthMm}
                         heightMm={heightMm}
                         depthMm={depthMm}
@@ -907,6 +1017,484 @@ export function WorkspaceScreen() {
           </div>
         </aside>
       )}
-    </div>
+    </>
+  );
+}
+
+type StudioTab = 'ops' | 'materials' | 'sheet' | 'render';
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+export function CadWorkspaceView({ project, projectNavigation }: WorkspaceViewProps) {
+  const user = useAuth((s) => s.user)!;
+  const authed = useAuth((s) => s.authed);
+  const canWrite = hasPermission(user.role, 'cad:write');
+  const projectId = project?.id;
+
+  const [error, setError] = useState<string | null>(null);
+
+  const [materials, setMaterials] = useState<MaterialProfileDto[]>([]);
+  const [samples, setSamples] = useState<SampleStepDto[]>([]);
+  const [selectedSampleId, setSelectedSampleId] = useState('layered_lightbox');
+
+  const [sessions, setSessions] = useState<CadSessionDto[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [glbBytes, setGlbBytes] = useState<ArrayBuffer | null>(null);
+
+  const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
+  const [selectedFaceId, setSelectedFaceId] = useState<string | null>(null);
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('three_quarter');
+  const [presetTrigger, setPresetTrigger] = useState(0);
+
+  const [studioTab, setStudioTab] = useState<StudioTab>('ops');
+  const [busy, setBusy] = useState(false);
+
+  const [exportsList, setExportsList] = useState<CadExportDto[]>([]);
+  const [svgPreview, setSvgPreview] = useState<string | null>(null);
+
+  const [renders, setRenders] = useState<RenderJobDto[]>([]);
+  const [renderImages, setRenderImages] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    authed(async (token) => {
+      const [m, s] = await Promise.all([cadApi.getMaterials(token), cadApi.getSamples(token)]);
+      return { materials: m.materials, samples: s.samples };
+    })
+      .then((res) => {
+        setMaterials(res.materials);
+        setSamples(res.samples);
+        if (res.samples[0]) setSelectedSampleId(res.samples[0].id);
+      })
+      .catch(() => {
+        // Compute catalog is optional when running isolated shell tests
+      });
+  }, [authed]);
+
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null;
+
+  const loadSessionArtifacts = useCallback(
+    async (session: CadSessionDto) => {
+      try {
+        const [glb, sheetsRes, rendersRes] = await Promise.all([
+          authed((token) => cadApi.fetchBinary(session.glbUrl, token)),
+          authed((token) => cadApi.listSheets(token, session.projectId, session.id)),
+          authed((token) => cadApi.listRenders(token, session.projectId, session.id)),
+        ]);
+        setGlbBytes(glb);
+        setExportsList(sheetsRes.exports);
+        setRenders(rendersRes.renders);
+        setSelectedPartId((prev) => prev ?? session.metadata.parts[0]?.partId ?? null);
+      } catch (e: unknown) {
+        setError(e instanceof Error ? e.message : 'Failed to load CAD artifacts');
+      }
+    },
+    [authed],
+  );
+
+  useEffect(() => {
+    if (!projectId) return;
+    setError(null);
+    authed((token) => cadApi.listSessions(token, projectId))
+      .then((res) => {
+        setSessions(res.sessions);
+        const first = res.sessions[0] ?? null;
+        setActiveSessionId(first?.id ?? null);
+        setSvgPreview(null);
+        setRenderImages({});
+        if (first) {
+          void loadSessionArtifacts(first);
+        } else {
+          setGlbBytes(null);
+          setExportsList([]);
+          setRenders([]);
+        }
+      })
+      .catch((e: unknown) =>
+        setError(e instanceof Error ? e.message : 'Failed to load CAD sessions'),
+      );
+  }, [projectId, authed, loadSessionArtifacts]);
+
+  // Poll running/queued render jobs
+  useEffect(() => {
+    if (!activeSession) return;
+    const hasPending = renders.some((r) => r.status === 'queued' || r.status === 'running');
+    if (!hasPending) return;
+    const timer = window.setInterval(() => {
+      authed((token) => cadApi.listRenders(token, activeSession.projectId, activeSession.id))
+        .then((res) => setRenders(res.renders))
+        .catch(() => {});
+    }, 1200);
+    return () => window.clearInterval(timer);
+  }, [renders, activeSession, authed]);
+
+  const handleLoadRenderImage = useCallback(
+    async (job: RenderJobDto) => {
+      if (!job.imageUrl) return;
+      const buf = await authed((token) => cadApi.fetchBinary(job.imageUrl!, token));
+      const url = URL.createObjectURL(new Blob([buf], { type: 'image/png' }));
+      setRenderImages((prev) => ({ ...prev, [job.id]: url }));
+    },
+    [authed],
+  );
+
+  useEffect(() => {
+    for (const r of renders) {
+      if (r.status === 'completed' && r.imageUrl && !renderImages[r.id]) {
+        void handleLoadRenderImage(r);
+      }
+    }
+  }, [renders, renderImages, handleLoadRenderImage]);
+
+  const handleCreateSample = async () => {
+    if (!project) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await authed((token) =>
+        cadApi.createSampleSession(token, project.id, { sampleId: selectedSampleId }),
+      );
+      setSessions((prev) => [res.session, ...prev]);
+      setActiveSessionId(res.session.id);
+      setSelectedPartId(res.session.metadata.parts[0]?.partId ?? null);
+      setSelectedFaceId(null);
+      await loadSessionArtifacts(res.session);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to create sample CAD session');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStepUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !project) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const buf = await file.arrayBuffer();
+      const res = await authed((token) =>
+        cadApi.uploadStepSession(token, project.id, {
+          name: file.name.replace(/\.(step|stp)$/i, ''),
+          filename: file.name,
+          stepBase64: arrayBufferToBase64(buf),
+        }),
+      );
+      setSessions((prev) => [res.session, ...prev]);
+      setActiveSessionId(res.session.id);
+      setSelectedPartId(res.session.metadata.parts[0]?.partId ?? null);
+      setSelectedFaceId(null);
+      await loadSessionArtifacts(res.session);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'STEP upload failed');
+    } finally {
+      setBusy(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleApplyOps = async (nextOps: CadOp[]) => {
+    if (!activeSession) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await authed((token) =>
+        cadApi.applyOps(token, activeSession.projectId, activeSession.id, nextOps),
+      );
+      setSessions((prev) => prev.map((s) => (s.id === res.session.id ? res.session : s)));
+      const glb = await authed((token) => cadApi.fetchBinary(res.session.glbUrl, token));
+      setGlbBytes(glb);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to rebuild CAD');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDownloadBinary = async (path: string, filename: string) => {
+    try {
+      const buf = await authed((token) => cadApi.fetchBinary(path, token));
+      const url = URL.createObjectURL(new Blob([buf]));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Download failed');
+    }
+  };
+
+  const handlePreviewSvg = async (exp: CadExportDto) => {
+    const buf = await authed((token) => cadApi.fetchBinary(exp.downloadUrl, token));
+    setSvgPreview(new TextDecoder().decode(buf));
+  };
+
+  const handleGenerateSheet = async (opts: Partial<SheetExportRequest>) => {
+    if (!activeSession) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await authed((token) =>
+        cadApi.exportSheet(token, activeSession.projectId, activeSession.id, opts),
+      );
+      setExportsList((prev) => [res.export, ...prev]);
+      if (res.export.format === 'svg') {
+        await handlePreviewSvg(res.export);
+      }
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Sheet export failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSubmitRender = async (opts: Partial<RenderJobRequest>) => {
+    if (!activeSession) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await authed((token) =>
+        cadApi.submitRender(token, activeSession.projectId, activeSession.id, opts),
+      );
+      setRenders((prev) => [res.render, ...prev]);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Render submission failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCancelRender = async (jobId: string) => {
+    if (!activeSession) return;
+    const res = await authed((token) =>
+      cadApi.cancelRenderJob(token, activeSession.projectId, activeSession.id, jobId),
+    );
+    setRenders((prev) => prev.map((r) => (r.id === res.render.id ? res.render : r)));
+  };
+
+  const triggerPreset = (preset: CameraPreset) => {
+    setCameraPreset(preset);
+    setPresetTrigger((n) => n + 1);
+  };
+
+  return (
+    <>
+      <aside className="sidebar" aria-label="Projects and CAD sessions">
+        {projectNavigation}
+        {error && (
+          <div role="alert" className="error small" style={{ marginBottom: 8 }}>
+            {error}
+          </div>
+        )}
+
+        {project && (
+          <div className="sidebar-cad">
+            <h2>CAD Sessions</h2>
+            {canWrite && (
+              <div className="cad-actions">
+                <label className="btn small-btn upload-btn">
+                  Upload .STEP / .STP
+                  <input
+                    type="file"
+                    accept=".step,.stp"
+                    hidden
+                    disabled={busy}
+                    onChange={(e) => void handleStepUpload(e)}
+                  />
+                </label>
+                <div className="row-gap">
+                  <select
+                    aria-label="Sample STEP"
+                    value={selectedSampleId}
+                    onChange={(e) => setSelectedSampleId(e.target.value)}
+                  >
+                    {(samples.length > 0
+                      ? samples
+                      : [
+                          { id: 'layered_lightbox', name: 'Layered Lightbox', description: '' },
+                          { id: 'channel_sign_plate', name: 'Channel Sign Plate', description: '' },
+                          { id: 'mounting_bracket', name: 'Mounting Bracket', description: '' },
+                        ]
+                    ).map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn ghost small-btn"
+                    disabled={busy}
+                    onClick={() => void handleCreateSample()}
+                  >
+                    Load
+                  </button>
+                </div>
+              </div>
+            )}
+            <ul>
+              {sessions.map((s) => (
+                <li key={s.id}>
+                  <button
+                    className={s.id === activeSessionId ? 'item active' : 'item'}
+                    onClick={() => {
+                      setActiveSessionId(s.id);
+                      setSelectedPartId(s.metadata.parts[0]?.partId ?? null);
+                      setSelectedFaceId(null);
+                      void loadSessionArtifacts(s);
+                    }}
+                  >
+                    <div>{s.name}</div>
+                    <div className="small muted">
+                      {s.ops.length} ops · {s.metadata.solidCount} solids
+                    </div>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </aside>
+
+      <main className="stage" aria-label="Workspace">
+        <ViewportBoundary>
+          <Suspense fallback={null}>
+            <Viewport
+              mode="cad"
+              glbBytes={glbBytes}
+              selectedPartId={selectedPartId}
+              selectedFaceId={selectedFaceId}
+              cameraPreset={cameraPreset}
+              presetTrigger={presetTrigger}
+              onSelectPartFace={(partId, faceId) => {
+                setSelectedPartId(partId);
+                setSelectedFaceId(faceId);
+              }}
+            />
+          </Suspense>
+        </ViewportBoundary>
+
+        {activeSession && (
+          <div className="viewport-hud">
+            <div className="hud-badge small">{activeSession.name}</div>
+            <div className="row-gap">
+              {(['three_quarter', 'front', 'top', 'side', 'fit'] as const).map((p) => (
+                <button key={p} type="button" className="pill" onClick={() => triggerPreset(p)}>
+                  {p === 'three_quarter' ? '3/4' : p[0]!.toUpperCase() + p.slice(1)}
+                </button>
+              ))}
+            </div>
+            {selectedPartId && (
+              <div className="hud-badge small">
+                Selected: <strong>{selectedPartId}</strong>
+                {selectedFaceId ? ` / ${selectedFaceId}` : ''}
+              </div>
+            )}
+          </div>
+        )}
+
+        {!activeSession && (
+          <div className="empty">
+            <h2>{project ? project.name : 'Empty workspace'}</h2>
+            <p className="muted">
+              {project
+                ? 'Upload a STEP model or load a SpaceCrafter sample STEP from the sidebar to begin.'
+                : 'Select a project to get started.'}
+            </p>
+          </div>
+        )}
+      </main>
+
+      {project && (
+        <aside className="studio-dock" aria-label="CAD Studio Tools">
+          <div className="studio-tabs" role="tablist">
+            {(
+              [
+                ['ops', 'Model & Ops'],
+                ['materials', 'Materials'],
+                ['sheet', '2D Sheet'],
+                ['render', 'Cycles Render'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                role="tab"
+                aria-selected={studioTab === id}
+                className={studioTab === id ? 'tab-btn active' : 'tab-btn'}
+                onClick={() => setStudioTab(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="studio-body">
+            {!activeSession ? (
+              <p className="muted small">
+                Load or upload a STEP file to inspect geometry, apply ops, export 2D sheets, or
+                render with Cycles.
+              </p>
+            ) : studioTab === 'ops' ? (
+              <OpsPanel
+                session={activeSession}
+                materials={materials}
+                selectedPartId={selectedPartId}
+                selectedFaceId={selectedFaceId}
+                canWrite={canWrite}
+                busy={busy}
+                onSelectPartFace={(partId, faceId) => {
+                  setSelectedPartId(partId);
+                  setSelectedFaceId(faceId);
+                }}
+                onApplyOps={handleApplyOps}
+                onDownloadBinary={handleDownloadBinary}
+              />
+            ) : studioTab === 'materials' ? (
+              <MaterialsPanel
+                session={activeSession}
+                materials={materials}
+                selectedPartId={selectedPartId}
+                selectedFaceId={selectedFaceId}
+                canWrite={canWrite}
+                busy={busy}
+                onApplyOps={handleApplyOps}
+              />
+            ) : studioTab === 'sheet' ? (
+              <SheetExporterPanel
+                session={activeSession}
+                exportsList={exportsList}
+                canWrite={canWrite}
+                busy={busy}
+                svgPreview={svgPreview}
+                onGenerateSheet={handleGenerateSheet}
+                onPreviewSvg={handlePreviewSvg}
+                onDownloadBinary={handleDownloadBinary}
+              />
+            ) : (
+              <RenderQueuePanel
+                renders={renders}
+                renderImages={renderImages}
+                canWrite={canWrite}
+                busy={busy}
+                onSubmitRender={handleSubmitRender}
+                onCancelRender={handleCancelRender}
+                onLoadRenderImage={handleLoadRenderImage}
+                onDownloadBinary={handleDownloadBinary}
+              />
+            )}
+          </div>
+        </aside>
+      )}
+    </>
   );
 }

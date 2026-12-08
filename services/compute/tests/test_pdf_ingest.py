@@ -4,8 +4,10 @@ import subprocess
 import sys
 
 import pymupdf
+from fastapi.testclient import TestClient
 
 from spc_compute.pdf_ingest import inspect_and_extract_pdf
+from spc_compute.server import app
 
 
 def _make_brand_pdf() -> bytes:
@@ -64,3 +66,17 @@ def test_pdf_ingest_respects_selected_pages_via_cli(tmp_path) -> None:
     assert parsed["selectedPages"] == [2]
     assert len(parsed["pages"]) == 1
     assert "#dc2626" in parsed["pages"][0]["extractedColorsHex"]
+
+
+def test_http_worker_serves_pdf_and_cad_on_same_process() -> None:
+    with TestClient(app) as client:
+        assert {"pdf-ingest", "cad"} <= set(client.get("/health").json()["workers"])
+        assert client.get("/samples").json()["samples"]
+        response = client.post(
+            "/jobs/pdf-ingest",
+            json={"pdfBase64": base64.b64encode(_make_brand_pdf()).decode(), "selectedPages": [2]},
+        )
+        assert response.status_code == 200
+        assert response.json()["selectedPages"] == [2]
+        assert "#dc2626" in response.json()["pages"][0]["extractedColorsHex"]
+        assert client.post("/jobs/pdf-ingest", json={"pdfBase64": "%"}).status_code == 400

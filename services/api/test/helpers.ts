@@ -36,7 +36,7 @@ export interface TestEnv {
 
 export async function createTestEnv(
   overrides: Record<string, string> = {},
-  appOverrides: Partial<Pick<AppDeps, 'modelRouter' | 'storage' | 'pdfCompute'>> = {},
+  appOverrides: Omit<AppDeps, 'db' | 'config'> = {},
 ): Promise<TestEnv> {
   const config = loadConfig({ NODE_ENV: 'test', ...overrides } as NodeJS.ProcessEnv);
   const handle = await createDb();

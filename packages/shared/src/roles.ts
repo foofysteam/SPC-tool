@@ -13,6 +13,8 @@ export type Permission =
   | 'projects:create'
   | 'projects:read-all'
   | 'projects:read-assigned'
+  | 'cad:read'
+  | 'cad:write'
   | 'models:status'
   | 'audit:read'
   | 'kb:read'
@@ -29,6 +31,8 @@ const PERMISSIONS: Record<Role, readonly Permission[]> = {
     'projects:create',
     'projects:read-all',
     'projects:read-assigned',
+    'cad:read',
+    'cad:write',
     'models:status',
     'audit:read',
     'kb:read',
@@ -41,6 +45,8 @@ const PERMISSIONS: Record<Role, readonly Permission[]> = {
   designer: [
     'projects:read-all',
     'projects:read-assigned',
+    'cad:read',
+    'cad:write',
     'models:status',
     'kb:read',
     'assets:read',
@@ -50,6 +56,7 @@ const PERMISSIONS: Record<Role, readonly Permission[]> = {
   ],
   client: [
     'projects:read-assigned',
+    'cad:read',
     'kb:read',
     'assets:read',
     'assets:write',

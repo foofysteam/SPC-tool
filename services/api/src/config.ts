@@ -29,6 +29,7 @@ export interface Config {
   publicApiUrl: string;
   databaseUrl: string | null;
   dataDir: string;
+  computeUrl: string;
   jwtSecret: string;
   storageSigningSecret: string;
   storageDriver: 'local' | 's3';
@@ -58,6 +59,7 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): Config {
   const port = Number(source.PORT ?? 4000);
   const host = source.HOST ?? '127.0.0.1';
   const dataDir = source.DATA_DIR ?? '.data/pglite';
+  const computeWorkerUrl = source.COMPUTE_WORKER_URL?.trim().replace(/\/+$/, '') || null;
   const storageSigningSecret = source.STORAGE_SIGNING_SECRET?.trim() || jwtSecret;
 
   const s3Bucket = source.S3_BUCKET?.trim();
@@ -80,6 +82,11 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): Config {
     publicApiUrl: (source.PUBLIC_API_URL?.trim() || `http://${host}:${port}`).replace(/\/+$/, ''),
     databaseUrl: source.DATABASE_URL?.trim() || null,
     dataDir,
+    computeUrl:
+      source.CAD_COMPUTE_URL?.trim().replace(/\/+$/, '') ||
+      source.COMPUTE_URL?.trim().replace(/\/+$/, '') ||
+      computeWorkerUrl ||
+      'http://127.0.0.1:8100',
     jwtSecret,
     storageSigningSecret,
     storageDriver,
@@ -103,7 +110,7 @@ export function loadConfig(source: NodeJS.ProcessEnv = process.env): Config {
     refreshTokenTtlSeconds: 30 * 24 * 60 * 60,
     maxFailedLogins: 5,
     lockoutSeconds: 15 * 60,
-    computeWorkerUrl: source.COMPUTE_WORKER_URL?.trim() || null,
+    computeWorkerUrl,
     pythonBin: source.PYTHON_BIN?.trim() || 'python3',
     modelKeys: {
       gemini: source.GEMINI_API_KEY?.trim() || undefined,

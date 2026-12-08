@@ -3,6 +3,7 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import { ZodError, type ZodType } from 'zod';
 import { hasPermission, type Permission } from '@spc/shared';
 import { AuthService, type AuthContext } from './auth-service';
+import { HttpComputeClient, type ComputeClient } from './compute-client';
 import { DefaultPdfComputeClient, type PdfComputeClient } from './compute/pdf-client';
 import type { Config } from './config';
 import type { Db } from './db';
@@ -11,10 +12,16 @@ import { createDefaultProviders, ModelRouter } from './model-router';
 import { registerAdminRoutes } from './routes/admin';
 import { registerAssetRoutes } from './routes/assets';
 import { registerAuthRoutes } from './routes/auth';
+import { registerCadRoutes } from './routes/cad';
 import { registerConceptRoutes } from './routes/concepts';
 import { registerKbRoutes } from './routes/kb';
 import { registerProjectRoutes } from './routes/projects';
-import { createStorageDriver, type StorageDriver } from './storage';
+import {
+  createStorageDriver,
+  withArtifactStorage,
+  type StorageDriver,
+  type StudioStorage,
+} from './storage';
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -26,6 +33,7 @@ export interface AppDeps {
   db: Db;
   config: Config;
   modelRouter?: ModelRouter;
+  computeClient?: ComputeClient;
   storage?: StorageDriver;
   pdfCompute?: PdfComputeClient;
 }
@@ -35,7 +43,8 @@ export interface AppContext {
   config: Config;
   auth: AuthService;
   modelRouter: ModelRouter;
-  storage: StorageDriver;
+  compute: ComputeClient;
+  storage: StudioStorage;
   pdfCompute: PdfComputeClient;
   /** Requires a valid session. Blocks accounts that still must change their password. */
   requireAuth: (opts?: { allowPasswordChange?: boolean }) => (req: FastifyRequest) => Promise<void>;
@@ -52,7 +61,8 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
   const auth = new AuthService(db, config);
   const modelRouter = deps.modelRouter ?? new ModelRouter(createDefaultProviders(config.modelKeys));
-  const storage = deps.storage ?? createStorageDriver(config);
+  const compute = deps.computeClient ?? new HttpComputeClient(config.computeUrl);
+  const storage = withArtifactStorage(deps.storage ?? createStorageDriver(config));
   const pdfCompute = deps.pdfCompute ?? new DefaultPdfComputeClient(config);
 
   await app.register(cors, { origin: config.corsOrigins, credentials: false });
@@ -120,6 +130,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
     config,
     auth,
     modelRouter,
+    compute,
     storage,
     pdfCompute,
     requireAuth,
@@ -136,6 +147,19 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       registerKbRoutes(v1, ctx);
       registerAssetRoutes(v1, ctx);
       registerConceptRoutes(v1, ctx);
+      await v1.register(async (cad) => {
+        cad.addHook('onRoute', (route) => {
+          // Keep the CAD limits for STEP uploads and SVG-bearing operation batches.
+          if (
+            route.method === 'POST' &&
+            (route.routePath === '/projects/:id/cad/sessions' ||
+              route.routePath === '/projects/:id/cad/sessions/:sessionId/ops')
+          ) {
+            route.bodyLimit = 64 * 1024 * 1024;
+          }
+        });
+        registerCadRoutes(cad, ctx);
+      });
     },
     { prefix: '/v1' },
   );

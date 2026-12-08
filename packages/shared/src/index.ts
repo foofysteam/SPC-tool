@@ -6,3 +6,4 @@ export * from './kb';
 export * from './dfm';
 export * from './calibration';
 export * from './assets';
+export * from './cad';
