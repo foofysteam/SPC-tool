@@ -474,6 +474,9 @@
 .sc-revision small {
   color: var(--sc-muted);
 }
+.sc-revision .sc-output-scope {
+  display: block;
+}
 .sc-subnav {
   display: flex;
   gap: 4px;
