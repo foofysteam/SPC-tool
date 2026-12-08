@@ -310,28 +310,29 @@ function DrawingPanel({
         )}
       </section>
 
-      {svgPreview && <DrawingPreview key={svgPreview} svg={svgPreview} />}
-
-      <section className="output-card">
-        <div className="output-section-label">
-          <h3>Exported drawings</h3>
-          <span className="output-chip">{exportsList.length}</span>
-        </div>
-        {exportsList.length === 0 ? (
-          <p className="output-empty">No drawings exported yet.</p>
-        ) : (
-          <ul className="output-list">
-            {exportsList.map((exp) => (
-              <DrawingRow
-                key={exp.id}
-                exp={exp}
-                onPreviewSvg={onPreviewSvg}
-                onDownloadBinary={onDownloadBinary}
-              />
-            ))}
-          </ul>
-        )}
-      </section>
+      <div className="output-results">
+        {svgPreview && <DrawingPreview key={svgPreview} svg={svgPreview} />}
+        <section className="output-card">
+          <div className="output-section-label">
+            <h3>Exported drawings</h3>
+            <span className="output-chip">{exportsList.length}</span>
+          </div>
+          {exportsList.length === 0 ? (
+            <p className="output-empty">No drawings exported yet.</p>
+          ) : (
+            <ul className="output-list">
+              {exportsList.map((exp) => (
+                <DrawingRow
+                  key={exp.id}
+                  exp={exp}
+                  onPreviewSvg={onPreviewSvg}
+                  onDownloadBinary={onDownloadBinary}
+                />
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
     </div>
   );
 }
@@ -401,6 +402,11 @@ function DrawingRow({
         {PROJECTIONS[exp.projection]} ·{' '}
         {exp.purpose === 'fabrication' ? 'Fabrication handoff' : 'Draft drawing'}
       </p>
+      {exp.drawing && (
+        <p className="output-meta">
+          {exp.drawing.title} · Title block {exp.drawing.revision} · Scale {exp.drawing.scaleRatio}
+        </p>
+      )}
       <div className="output-actions">
         {exp.format === 'svg' && (
           <button

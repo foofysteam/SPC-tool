@@ -81,7 +81,8 @@ describe('desktop shell & studio workspace', () => {
     await userEvent.type(await screen.findByLabelText('Email'), 'a@b.test');
     await userEvent.type(screen.getByLabelText('Password'), 'correct-password');
     await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
-    expect(await screen.findByRole('heading', { name: 'Empty workspace' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Your projects' })).toBeInTheDocument();
+    expect(await screen.findByText('No projects assigned')).toBeInTheDocument();
     expect(screen.getByText('designer')).toBeInTheDocument();
     expect(localStorage.getItem('spc.dev-insecure.refresh-token')).toBe('refresh-token-value-1');
     const loginCall = fetchMock.mock.calls.find(([u]) => u.endsWith('/v1/auth/login'))!;
@@ -126,9 +127,12 @@ describe('desktop shell & studio workspace', () => {
       return { status: 404 };
     });
     render(<App />);
-    expect(await screen.findByRole('button', { name: 'Lobby sign' })).toBeInTheDocument();
-    expect(await screen.findByText(/Private Asset Vault/i)).toBeInTheDocument();
-    expect(screen.getByText(/Material & Machine DFM/i)).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole('button', { name: 'Open Lobby sign' }));
+    expect(await screen.findByRole('heading', { name: 'Lobby sign' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Concepts' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    );
     expect(localStorage.getItem('spc.dev-insecure.refresh-token')).toBe('refresh-token-value-1');
   });
 
@@ -167,7 +171,7 @@ describe('desktop shell & studio workspace', () => {
     await userEvent.type(screen.getByLabelText('Confirm new password'), 'a-brand-new-password');
     await userEvent.click(screen.getByRole('button', { name: 'Change password' }));
     await waitFor(() =>
-      expect(screen.getByRole('heading', { name: 'Empty workspace' })).toBeInTheDocument(),
+      expect(screen.getByRole('heading', { name: 'Your projects' })).toBeInTheDocument(),
     );
   });
 
@@ -190,7 +194,9 @@ describe('desktop shell & studio workspace', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Sign out' }));
     expect(await screen.findByRole('form', { name: 'Sign in' })).toBeInTheDocument();
-    expect(fetchMock.mock.calls.some(([u]) => u.endsWith('/v1/auth/logout'))).toBe(true);
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.some(([u]) => u.endsWith('/v1/auth/logout'))).toBe(true),
+    );
     expect(localStorage.getItem('spc.dev-insecure.refresh-token')).toBeNull();
   });
 
@@ -276,6 +282,7 @@ describe('desktop shell & studio workspace', () => {
     });
 
     render(<App />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Open Flagship' }));
     await userEvent.click(
       await screen.findByRole('button', { name: 'Validate Manufacturability' }),
     );
@@ -284,7 +291,8 @@ describe('desktop shell & studio workspace', () => {
     ).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: 'Generate Concept' }));
-    expect(await screen.findByText(/Model API Key Required:/i)).toBeInTheDocument();
-    expect(screen.getByText(/GEMINI_API_KEY, OPENAI_API_KEY/i)).toBeInTheDocument();
+    expect(await screen.findByText(/No image provider is configured/i)).toBeVisible();
+    expect(screen.getByText('Image not generated')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Compile Prompt' })).toBeEnabled();
   });
 });

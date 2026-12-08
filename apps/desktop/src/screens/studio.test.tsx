@@ -25,6 +25,7 @@ function makeSession(opsCount = 0): CadSessionDto {
   return {
     id: 'sess-1',
     projectId: 'p1',
+    revisionId: `r${opsCount}`,
     name: 'Layered Lightbox',
     sourceFilename: 'layered_lightbox.step',
     sourceSha256: 'deadbeef',
@@ -87,6 +88,7 @@ beforeEach(() => {
   } else {
     vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-png');
   }
+  if (!URL.revokeObjectURL) URL.revokeObjectURL = vi.fn();
 });
 
 afterEach(() => {
@@ -94,13 +96,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('CAD Studio workflow in WorkspaceScreen', () => {
+describe('CAD Studio workflow in the project workspace', () => {
   it('loads sample STEP, replays ops, exports 2D SVG sheet, and runs Cycles render', async () => {
     let sessions: CadSessionDto[] = [];
     let exportsList: CadExportDto[] = [];
     let rendersList: RenderJobDto[] = [];
 
-    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      const url = input.split('?')[0]!;
       if (url.endsWith('/v1/auth/refresh')) {
         return new Response(
           JSON.stringify({
@@ -186,6 +189,8 @@ describe('CAD Studio workflow in WorkspaceScreen', () => {
       if (url.endsWith('/v1/projects/p1/cad/sessions/sess-1/sheets') && init?.method === 'POST') {
         const exp: CadExportDto = {
           id: 'exp-1',
+          revisionId: 'r1',
+          drawing: null,
           sessionId: 'sess-1',
           projectId: 'p1',
           format: 'svg',
@@ -216,6 +221,7 @@ describe('CAD Studio workflow in WorkspaceScreen', () => {
       if (url.endsWith('/v1/projects/p1/cad/sessions/sess-1/renders') && init?.method === 'POST') {
         const r: RenderJobDto = {
           id: 'rj-1',
+          revisionId: 'r1',
           sessionId: 'sess-1',
           projectId: 'p1',
           preset: 'hero_three_quarter',
@@ -245,15 +251,12 @@ describe('CAD Studio workflow in WorkspaceScreen', () => {
     render(<App />);
 
     // Select the project and open CAD from the shared workspace.
-    await userEvent.click(await screen.findByRole('button', { name: 'Lobby Lightbox' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Open Lobby Lightbox' }));
     await userEvent.click(screen.getByRole('button', { name: 'CAD' }));
-    expect(screen.getByRole('button', { name: 'Lobby Lightbox' })).toHaveAttribute(
-      'aria-current',
-      'true',
-    );
+    expect(screen.getByRole('button', { name: 'CAD' })).toHaveAttribute('aria-current', 'page');
 
     // Load sample STEP
-    await userEvent.click(await screen.findByRole('button', { name: 'Load' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Load sample' }));
     expect(await screen.findByText('LightboxCabinet')).toBeInTheDocument();
     expect(screen.getByText(/Powder coat cabinet before acrylic assembly/i)).toBeInTheDocument();
 
@@ -264,21 +267,24 @@ describe('CAD Studio workflow in WorkspaceScreen', () => {
     );
 
     // Switch to 2D Sheet tab & generate SVG sheet
-    await userEvent.click(screen.getByRole('tab', { name: '2D Sheet' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Generate 2D Sheet' }));
-    expect(await screen.findByText('TITLE BLOCK')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Outputs' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Generate 2D Sheet' }));
+    expect(await screen.findByRole('img', { name: /drawing/i })).toBeVisible();
 
     // Switch to Cycles Render tab & submit render
-    await userEvent.click(screen.getByRole('tab', { name: 'Cycles Render' }));
-    await userEvent.click(screen.getByRole('button', { name: 'Render with Cycles' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Renders' }));
+    await userEvent.click(
+      await screen.findByRole('button', { name: /queue.*render|render with cycles/i }),
+    );
     expect(await screen.findByText('Cached')).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole('button', { name: /preview png/i }));
     expect(await screen.findByRole('img', { name: 'Cycles render: Hero ¾ studio' })).toBeVisible();
 
     await userEvent.click(screen.getByRole('button', { name: 'Concepts' }));
-    expect(screen.getByRole('heading', { name: 'Private Asset Vault' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Lobby Lightbox' })).toHaveAttribute(
+    expect(screen.getByRole('heading', { name: 'Lobby Lightbox' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Concepts' })).toHaveAttribute(
       'aria-current',
-      'true',
+      'page',
     );
   });
 });

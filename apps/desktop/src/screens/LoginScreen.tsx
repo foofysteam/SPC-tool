@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { useAuth } from '../state/auth';
+import { ApiRequestError } from '../lib/api';
+import { supportsStudioSignIn } from '../lib/secure-store';
 
 export function LoginScreen() {
   const login = useAuth((s) => s.login);
@@ -16,17 +18,28 @@ export function LoginScreen() {
     try {
       await login(email, password);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sign-in failed');
+      const needsAdmin =
+        err instanceof ApiRequestError &&
+        ['device_limit', 'seat_expired', 'seat_inactive', 'account_disabled'].includes(err.code);
+      setError(
+        needsAdmin
+          ? `${err.message}. Contact your studio administrator to restore access.`
+          : err instanceof Error
+            ? err.message
+            : 'Sign-in failed',
+      );
     } finally {
       setBusy(false);
     }
   }
 
   const message = error ?? storedError;
+  const canSignIn = supportsStudioSignIn();
 
   return (
-    <div className="center">
+    <div className="center sc-login">
       <form className="card login" onSubmit={submit} aria-label="Sign in">
+        <p className="sc-login-kicker">PRIVATE WORKSPACE / 01</p>
         <h1>SpaceCrafter Studio</h1>
         <p className="muted">Sign in with the credentials issued to you by SpaceCrafter.</p>
         <label>
@@ -54,7 +67,8 @@ export function LoginScreen() {
             {message}
           </div>
         )}
-        <button className="btn" disabled={busy}>
+        {!canSignIn && <p>Open the installed SpaceCrafter desktop app to sign in.</p>}
+        <button className="btn" disabled={busy || !canSignIn} type="submit">
           {busy ? 'Signing in…' : 'Sign in'}
         </button>
         <p className="muted small">No account? Access is by invitation only.</p>

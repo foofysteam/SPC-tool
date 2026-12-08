@@ -8,6 +8,7 @@ import { SheetExporterPanel } from './SheetExporterPanel';
 const written = { canWrite: true, busy: false };
 const session: CadSessionDto = {
   id: 'sess-1',
+  revisionId: 'revision-2',
   projectId: 'p1',
   name: 'Lightbox',
   sourceFilename: 'lightbox.step',
@@ -35,6 +36,8 @@ const session: CadSessionDto = {
 };
 const drawing: CadExportDto = {
   id: 'drawing-1',
+  revisionId: session.revisionId,
+  drawing: null,
   sessionId: session.id,
   projectId: session.projectId,
   format: 'svg',
@@ -47,6 +50,7 @@ const drawing: CadExportDto = {
 };
 const queued: RenderJobDto = {
   id: 'job-1',
+  revisionId: session.revisionId,
   sessionId: session.id,
   projectId: session.projectId,
   preset: 'hero_three_quarter',

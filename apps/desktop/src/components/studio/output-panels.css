@@ -11,6 +11,7 @@
   --output-alert-soft: #faede7;
 
   display: grid;
+  align-items: start;
   min-width: 0;
   gap: 12px;
   color: var(--output-ink);
@@ -18,6 +19,18 @@
   font-size: 0.875rem;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+
+.output-results {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+
+@media (min-width: 1050px) {
+  .output-panel {
+    grid-template-columns: minmax(330px, 0.72fr) minmax(0, 1fr);
+  }
 }
 
 .output-panel p,

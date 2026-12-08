@@ -5,6 +5,7 @@ import type {
   AssetMetadata,
   CadExportDto,
   CadOp,
+  CadRevisionPrecondition,
   CadSessionDto,
   ConceptDto,
   DfmCheckInput,
@@ -226,40 +227,46 @@ export const cadApi = {
       token,
       body,
     }),
-  applyOps: (token: string, projectId: string, sessionId: string, ops: CadOp[]) =>
+  applyOps: (
+    token: string,
+    projectId: string,
+    sessionId: string,
+    ops: CadOp[],
+    expectedRevision?: string,
+  ) =>
     request<{ session: CadSessionDto }>(
       'POST',
       `/v1/projects/${projectId}/cad/sessions/${sessionId}/ops`,
-      { token, body: { ops } },
+      { token, body: { ops, expectedRevision } },
     ),
-  listSheets: (token: string, projectId: string, sessionId: string) =>
+  listSheets: (token: string, projectId: string, sessionId: string, revision?: string) =>
     request<{ exports: CadExportDto[] }>(
       'GET',
-      `/v1/projects/${projectId}/cad/sessions/${sessionId}/sheets`,
+      `/v1/projects/${projectId}/cad/sessions/${sessionId}/sheets${revision ? `?revision=${encodeURIComponent(revision)}` : ''}`,
       { token },
     ),
   exportSheet: (
     token: string,
     projectId: string,
     sessionId: string,
-    body: Partial<SheetExportRequest>,
+    body: Partial<SheetExportRequest & CadRevisionPrecondition>,
   ) =>
     request<{ export: CadExportDto; meta: Record<string, unknown> }>(
       'POST',
       `/v1/projects/${projectId}/cad/sessions/${sessionId}/sheets`,
       { token, body },
     ),
-  listRenders: (token: string, projectId: string, sessionId: string) =>
+  listRenders: (token: string, projectId: string, sessionId: string, revision?: string) =>
     request<{ renders: RenderJobDto[] }>(
       'GET',
-      `/v1/projects/${projectId}/cad/sessions/${sessionId}/renders`,
+      `/v1/projects/${projectId}/cad/sessions/${sessionId}/renders${revision ? `?revision=${encodeURIComponent(revision)}` : ''}`,
       { token },
     ),
   submitRender: (
     token: string,
     projectId: string,
     sessionId: string,
-    body: Partial<RenderJobRequest>,
+    body: Partial<RenderJobRequest & CadRevisionPrecondition>,
   ) =>
     request<{ render: RenderJobDto }>(
       'POST',

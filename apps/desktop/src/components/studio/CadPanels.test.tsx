@@ -22,6 +22,7 @@ const bbox = {
 };
 const makeSession = (ops: CadOp[] = []): CadSessionDto => ({
   id: 'sess',
+  revisionId: 'revision-a',
   projectId: 'project',
   name: 'Test panel',
   sourceFilename: 'panel.step',
