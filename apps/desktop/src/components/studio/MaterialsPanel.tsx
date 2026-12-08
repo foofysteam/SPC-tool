@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useId, useState, type FormEvent } from 'react';
 import type { CadOp, CadSessionDto, MaterialProfileDto } from '@spc/shared';
+import { CadOpFeedback, getCadSelection, useCadOpSubmission, type ApplyCadOps } from './OpsPanel';
 
 interface MaterialsPanelProps {
   session: CadSessionDto;
@@ -8,10 +9,17 @@ interface MaterialsPanelProps {
   selectedFaceId: string | null;
   canWrite: boolean;
   busy: boolean;
-  onApplyOps: (nextOps: CadOp[]) => Promise<void>;
+  /** Resolve after the edit is saved; reject or return false when it wasn't saved. */
+  onApplyOps: ApplyCadOps;
 }
 
-export function MaterialsPanel({
+export function MaterialsPanel(props: MaterialsPanelProps) {
+  return (
+    <SessionMaterialsPanel key={`${props.session.projectId}:${props.session.id}`} {...props} />
+  );
+}
+
+function SessionMaterialsPanel({
   session,
   materials,
   selectedPartId,
@@ -20,79 +28,180 @@ export function MaterialsPanel({
   busy,
   onApplyOps,
 }: MaterialsPanelProps) {
-  const parts = session.metadata.parts;
-  const activePartId = selectedPartId ?? parts[0]?.partId ?? null;
-  const [targetScope, setTargetScope] = useState<'part' | 'face'>(selectedFaceId ? 'face' : 'part');
+  const { part, face } = getCadSelection(session, selectedPartId, selectedFaceId);
+  const [scope, setScope] = useState<'part' | 'face'>(face ? 'face' : 'part');
+  const [materialId, setMaterialId] = useState('');
   const [customHex, setCustomHex] = useState('#3568d4');
+  const [attempted, setAttempted] = useState(false);
+  const submission = useCadOpSubmission(onApplyOps, busy);
+  const id = useId();
+  const profile = materials.find((item) => item.id === materialId);
+  const faceOverride = face && session.metadata.faceMaterialOverrides[face.faceId];
+  const partFinish = part && {
+    materialId: part.materialId,
+    customHex: part.customHex,
+  };
+  const current = scope === 'face' ? face && (faceOverride ?? partFinish) : partFinish;
+  const custom = profile?.id === 'paint_pu_custom';
+  const normalizedHex = customHex.trim();
+  const validHex = /^#[\da-f]{6}$/i.test(normalizedHex);
+  const showHexError = attempted && custom && !validHex;
+  const hasTarget = !!part && (scope === 'part' || !!face);
+  const atLimit = session.ops.length >= 200;
+  const disabled = submission.disabled || !canWrite || !hasTarget || atLimit || !materials.length;
 
-  const applyMaterial = async (materialId: string) => {
-    if (!activePartId) return;
-    const effectiveFace = targetScope === 'face' ? (selectedFaceId ?? undefined) : undefined;
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (disabled || !part) return;
+    setAttempted(true);
+    if (!profile || (custom && !validHex)) {
+      const field = event.currentTarget.elements.namedItem(profile ? 'hex' : 'profile');
+      if (field instanceof HTMLElement) field.focus();
+      return;
+    }
     const op: CadOp = {
       type: 'material_swap',
-      partId: activePartId,
-      ...(effectiveFace ? { faceId: effectiveFace } : {}),
-      materialId,
-      ...(materialId === 'paint_pu_custom' ? { customHex } : {}),
+      partId: part.partId,
+      ...(scope === 'face' && face ? { faceId: face.faceId } : {}),
+      materialId: profile.id,
+      ...(custom ? { customHex: normalizedHex } : {}),
     };
-    await onApplyOps([...session.ops, op]);
-  };
+    if (await submission.submit([...session.ops, op])) setAttempted(false);
+  }
 
   return (
-    <div className="studio-stack">
-      <section className="studio-card">
-        <h3>Target Scope</h3>
-        <div className="row-gap">
-          <button
-            type="button"
-            className={targetScope === 'part' ? 'pill active' : 'pill'}
-            onClick={() => setTargetScope('part')}
+    <div className="cad-editor-panel">
+      <form className="cad-panel-card" noValidate onSubmit={(event) => void submit(event)}>
+        <h3>Material &amp; finish</h3>
+        <p className="cad-panel-muted">
+          Applies the CAD finish profile. This does not change stock thickness or specify a
+          fabrication material.
+        </p>
+        {!canWrite && <p>Read-only access. You can inspect the selected finish.</p>}
+        {!part && <p>Select a part in the model or the parts and faces panel.</p>}
+        {part && scope === 'face' && !face && (
+          <p>Pick a planar face again or explicitly switch to Whole part.</p>
+        )}
+        {atLimit && canWrite && <p>This model has 200 edits. Undo the last edit to add another.</p>}
+        <label>
+          Apply to
+          <select
+            value={scope}
+            disabled={submission.disabled || !part}
+            onChange={(event) => setScope(event.target.value === 'face' ? 'face' : 'part')}
           >
-            Whole Part ({activePartId ?? 'none'})
-          </button>
-          <button
-            type="button"
-            className={targetScope === 'face' ? 'pill active' : 'pill'}
-            disabled={!selectedFaceId}
-            onClick={() => setTargetScope('face')}
-          >
-            Face Only ({selectedFaceId ?? 'pick a face'})
-          </button>
-        </div>
-        <label style={{ marginTop: 8 }}>
-          Custom PU Paint Hex
-          <input type="color" value={customHex} onChange={(e) => setCustomHex(e.target.value)} />
+            <option value="part">Whole part</option>
+            <option value="face" disabled={!face}>
+              Selected face
+            </option>
+          </select>
         </label>
-      </section>
-
-      <section className="studio-card">
-        <h3>SpaceCrafter Material Profiles</h3>
-        <div className="material-grid">
-          {materials.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              className="material-card"
-              disabled={!canWrite || busy || !activePartId}
-              onClick={() => void applyMaterial(m.id)}
-              title={m.notes}
-            >
-              <span className="swatch" style={{ backgroundColor: m.baseColor }} />
-              <div className="material-info">
-                <strong>{m.name}</strong>
-                <span className="small muted">
-                  {m.category} ·{' '}
-                  {m.emissiveStrength > 0
-                    ? 'Emissive'
-                    : m.transmission > 0
-                      ? 'Translucent'
-                      : `Metal ${Math.round(m.metallic * 100)}%`}
-                </span>
+        {hasTarget && part && (
+          <p>
+            <strong>Target:</strong> {part.name}
+            {scope === 'face' && face ? ` · ${face.faceId}` : ' · Whole part'}
+          </p>
+        )}
+        {current && (
+          <p>
+            <strong>Current:</strong>{' '}
+            {materials.find((m) => m.id === current.materialId)?.name ?? current.materialId}
+            {current.customHex ? ` · ${current.customHex}` : ''}
+            {scope === 'face' && !faceOverride ? ' (inherited from part)' : ''}
+          </p>
+        )}
+        {canWrite && (
+          <>
+            <fieldset disabled={submission.disabled || !materials.length}>
+              <div className="cad-panel-field">
+                <label htmlFor={`${id}-profile`}>Material profile</label>
+                <select
+                  id={`${id}-profile`}
+                  name="profile"
+                  value={profile?.id ?? ''}
+                  required
+                  aria-invalid={attempted && !profile ? true : undefined}
+                  aria-describedby={attempted && !profile ? `${id}-profile-error` : undefined}
+                  onChange={(event) => setMaterialId(event.target.value)}
+                >
+                  <option value="">
+                    {materials.length ? 'Choose a finish' : 'Material profiles unavailable'}
+                  </option>
+                  {materials.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+                {attempted && !profile && (
+                  <span className="cad-panel-error" id={`${id}-profile-error`} role="alert">
+                    Choose a material profile.
+                  </span>
+                )}
               </div>
+              {custom && (
+                <div className="cad-panel-field">
+                  <label htmlFor={`${id}-hex`}>Custom paint color (hex)</label>
+                  <input
+                    id={`${id}-hex`}
+                    name="hex"
+                    type="text"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={customHex}
+                    required
+                    aria-invalid={showHexError ? true : undefined}
+                    aria-describedby={showHexError ? `${id}-hex-error` : `${id}-hex-hint`}
+                    onChange={(event) => setCustomHex(event.target.value)}
+                  />
+                  {showHexError ? (
+                    <span className="cad-panel-error" id={`${id}-hex-error`} role="alert">
+                      Enter # followed by six hex digits.
+                    </span>
+                  ) : (
+                    <span className="cad-panel-muted" id={`${id}-hex-hint`}>
+                      Example: #3568d4
+                    </span>
+                  )}
+                </div>
+              )}
+            </fieldset>
+            <section className="cad-panel-pending" aria-labelledby={`${id}-pending`}>
+              <h4 id={`${id}-pending`}>Pending material</h4>
+              {profile ? (
+                <>
+                  <p className="cad-panel-swatch-line">
+                    {(!custom || validHex) && (
+                      <span
+                        className="cad-panel-swatch"
+                        aria-hidden="true"
+                        style={{ backgroundColor: custom ? normalizedHex : profile.baseColor }}
+                      />
+                    )}
+                    <strong>{profile.name}</strong> · {profile.category}
+                    {custom
+                      ? validHex
+                        ? ` · ${normalizedHex}`
+                        : ' · Enter a valid hex color'
+                      : ''}
+                  </p>
+                  {profile.notes && <p className="cad-panel-muted">{profile.notes}</p>}
+                </>
+              ) : (
+                <p>Choose a material to see its finish here.</p>
+              )}
+            </section>
+            <button type="submit" className="cad-panel-action" aria-disabled={disabled}>
+              Apply material
             </button>
-          ))}
-        </div>
-      </section>
+            <CadOpFeedback
+              pending={submission.pending}
+              failed={submission.error}
+              message="Your finish selection is still here. Try again."
+            />
+          </>
+        )}
+      </form>
     </div>
   );
 }
