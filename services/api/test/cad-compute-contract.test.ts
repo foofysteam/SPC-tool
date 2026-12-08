@@ -121,6 +121,7 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
 
       const sessionUrl = `${root}/${created.json.session.id}`;
       const scaled = await env.api(adminToken, 'POST', `${sessionUrl}/ops`, {
+        expectedRevision: created.json.session.revisionId,
         ops: [{ type: 'scale', mode: 'target_dims', targetX: 900, targetY: 18, targetZ: 330 }],
       });
       expect(scaled.status, JSON.stringify(scaled.json.error)).toBe(200);
@@ -128,6 +129,7 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
       expect(scaledMeta.bbox.size).toEqual([900, 18, 330]);
       const scaledFace = scaledMeta.parts[0].planarFaces[0];
       const rebuilt = await env.api(adminToken, 'POST', `${sessionUrl}/ops`, {
+        expectedRevision: scaled.json.session.revisionId,
         ops: [
           ...scaled.json.session.ops,
           {
@@ -166,6 +168,7 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
 
       for (const format of ['svg', 'pdf'] as const) {
         const exported = await env.api(adminToken, 'POST', `${sessionUrl}/sheets`, {
+          expectedRevision: rebuilt.json.session.revisionId,
           format,
           sheetSize: 'A1',
           projection: 'first_angle',
@@ -231,12 +234,30 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
         expect(drawing).not.toContain('ISOMETRIC');
       }
 
-      const listed = await env.api(adminToken, 'GET', `${sessionUrl}/sheets`);
+      const listed = await env.api(
+        adminToken,
+        'GET',
+        `${sessionUrl}/sheets?revision=${rebuilt.json.session.revisionId}`,
+      );
       expect(listed.json.exports).toHaveLength(2);
       expect(listed.json.exports).toEqual(
         expect.arrayContaining([
-          expect.objectContaining({ sheetSize: 'A1', purpose: 'fabrication', format: 'svg' }),
-          expect.objectContaining({ sheetSize: 'A1', purpose: 'fabrication', format: 'pdf' }),
+          ...(['svg', 'pdf'] as const).map((format) =>
+            expect.objectContaining({
+              sheetSize: 'A1',
+              purpose: 'fabrication',
+              format,
+              revisionId: rebuilt.json.session.revisionId,
+              drawing: expect.objectContaining({
+                paperSize: 'A1',
+                sheetMode: 'fabrication',
+                projection: 'first_angle',
+                title: 'Offset Blind Hole',
+                revision: 'C7',
+                scaleRatio: '1:2',
+              }),
+            }),
+          ),
         ]),
       );
     } finally {

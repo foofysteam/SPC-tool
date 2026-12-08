@@ -300,12 +300,17 @@ export const sheetComputeMetadataSchema = z.object({
   svgPreview: z.string().optional(),
 });
 
+export const persistedDrawingSchema = sheetComputeMetadataSchema.omit({ svgPreview: true });
+export type PersistedDrawing = z.infer<typeof persistedDrawingSchema>;
+
 export interface CadExportDto {
   id: string;
   sessionId: string;
   projectId: string;
   /** Null for sheets created before revision tracking. */
   revisionId: string | null;
+  /** Null for drawings created before worker metadata was persisted. */
+  drawing: PersistedDrawing | null;
   format: SheetExportFormat;
   filename: string;
   projection: SheetProjection;

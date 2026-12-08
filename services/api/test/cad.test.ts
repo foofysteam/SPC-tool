@@ -127,7 +127,24 @@ function makeFakeCompute(): {
           : format === 'pdf'
             ? '%PDF-1.4\n%fake'
             : '0\nSECTION\n2\nHEADER\n0\nENDSEC\n0\nEOF\n';
-      return { format, file: Buffer.from(body), meta: { scaleLabel: '1:5' } };
+      return {
+        format,
+        file: Buffer.from(body),
+        meta: {
+          contractVersion: 1,
+          format,
+          units: 'mm',
+          scaleRatio: format === 'dxf' ? '1:1' : '1:5',
+          paperSize: format === 'dxf' ? null : options.sheetSize,
+          sheetMode: options.purpose,
+          projection: options.projection,
+          title: options.title ?? 'Test sheet',
+          revision: options.revision,
+          artifactKind: format === 'dxf' ? 'model_space_projection' : 'scaled_drawing',
+          bboxMm: [500, 60, 240],
+          views: {},
+        },
+      };
     },
     async submitRender(input) {
       jobCounter += 1;
@@ -558,15 +575,28 @@ describe('CAD sessions, ops replay, 2D sheets, and Cycles renders', () => {
         depthMm: 3,
       },
     ];
-    const rebuilt = await env.api(
-      designer.tokens.accessToken,
-      'POST',
-      `/v1/projects/${projA}/cad/sessions/${sessionId}/ops`,
-      { ops, expectedRevision: created.json.session.revisionId },
-    );
-    expect(rebuilt.status).toBe(200);
+    const revisionPath = `/v1/projects/${projA}/cad/sessions/${sessionId}/ops`;
+    const ambiguous = await env.api(designer.tokens.accessToken, 'POST', revisionPath, {
+      ops,
+      expectedRevision: created.json.session.revisionId,
+    });
+    expect(ambiguous.status).toBe(400);
+
+    let rebuilt = created;
+    for (const op of ops) {
+      rebuilt = await env.api(designer.tokens.accessToken, 'POST', revisionPath, {
+        ops: [...rebuilt.json.session.ops, op],
+        expectedRevision: rebuilt.json.session.revisionId,
+      });
+      expect(rebuilt.status).toBe(200);
+    }
     expect(rebuilt.json.session.ops).toHaveLength(4);
     expect(rebuilt.json.session.metadata.appliedOpsCount).toBe(4);
+    const reordered = await env.api(designer.tokens.accessToken, 'POST', revisionPath, {
+      ops: rebuilt.json.session.ops.slice(1),
+      expectedRevision: rebuilt.json.session.revisionId,
+    });
+    expect(reordered.status).toBe(400);
 
     // Source STEP stays immutable while modified STEP reflects ops
     const srcStepRes = await env.app.inject({

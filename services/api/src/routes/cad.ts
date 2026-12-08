@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { and, desc, eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import {
   cadRevisionPreconditionSchema,
+  persistedDrawingSchema,
   createSampleSessionSchema,
   renderJobRequestSchema,
   sheetExportRequestSchema,
@@ -107,6 +109,7 @@ function toCadExportDto(row: typeof cadExports.$inferSelect): CadExportDto {
     sessionId: row.sessionId,
     projectId: row.projectId,
     revisionId: row.revisionId,
+    drawing: row.drawing,
     format: row.format,
     filename: row.filename,
     projection: row.projection,
@@ -424,6 +427,22 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
         ...op,
         id: op.id ?? `op_${i + 1}_${randomUUID().slice(0, 6)}`,
       }));
+      // Face IDs describe the geometry immediately before an operation. Altering an
+      // earlier operation could point a retained face ID at an unrelated surface.
+      if (
+        opsWithIds.some((op) => 'faceId' in op && !!op.faceId) ||
+        session.ops.some((op) => 'faceId' in op && !!op.faceId)
+      ) {
+        const shared = Math.min(opsWithIds.length, session.ops.length);
+        const unchanged = session.ops
+          .slice(0, shared)
+          .every((op, i) => isDeepStrictEqual(op, opsWithIds[i]));
+        if (!unchanged || Math.abs(opsWithIds.length - session.ops.length) > 1) {
+          throw badRequest(
+            'Face-based edits must be added one at a time. Undo the latest edit before changing earlier geometry.',
+          );
+        }
+      }
 
       const sourceStep = await ctx.storage.get(session.sourceStepKey);
       const rebuilt = await ctx.compute.rebuildCad(sourceStep, opsWithIds);
@@ -471,16 +490,22 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
     },
   );
 
-  app.get<{ Params: { id: string; sessionId: string } }>(
+  app.get<{ Params: { id: string; sessionId: string }; Querystring: { revision?: string } }>(
     '/projects/:id/cad/sessions/:sessionId/sheets',
     { preHandler: ctx.requirePermission('cad:read') },
     async (req) => {
       const project = await requireProject(req.params.id, req.auth!.user);
       const session = await requireSession(project.id, req.params.sessionId);
+      if (req.query.revision) verifyArtifactRevision(session, req.query.revision);
       const rows = await ctx.db
         .select()
         .from(cadExports)
-        .where(eq(cadExports.sessionId, session.id))
+        .where(
+          and(
+            eq(cadExports.sessionId, session.id),
+            req.query.revision ? eq(cadExports.revisionId, req.query.revision) : undefined,
+          ),
+        )
         .orderBy(desc(cadExports.createdAt));
       return { exports: rows.map(toCadExportDto) };
     },
@@ -505,6 +530,14 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
       };
 
       const exported = await ctx.compute.exportSheet(currentStep, appliedMaterials, options);
+      const drawing = persistedDrawingSchema.safeParse(exported.meta);
+      if (!drawing.success) {
+        throw new AppError(
+          502,
+          'compute_invalid_response',
+          'Compute did not return valid drawing metadata.',
+        );
+      }
       const exportId = randomUUID();
       const safeName = session.name.replace(/[^a-zA-Z0-9_-]/g, '_');
       const filename = `${safeName}-${options.purpose}-${options.sheetSize}.${exported.format}`;
@@ -524,6 +557,7 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
           purpose: options.purpose,
           fileKey,
           revisionId,
+          drawing: drawing.data,
           createdBy: req.auth!.user.id,
         })
         .returning();
@@ -569,16 +603,22 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
     },
   );
 
-  app.get<{ Params: { id: string; sessionId: string } }>(
+  app.get<{ Params: { id: string; sessionId: string }; Querystring: { revision?: string } }>(
     '/projects/:id/cad/sessions/:sessionId/renders',
     { preHandler: ctx.requirePermission('cad:read') },
     async (req) => {
       const project = await requireProject(req.params.id, req.auth!.user);
       const session = await requireSession(project.id, req.params.sessionId);
+      if (req.query.revision) verifyArtifactRevision(session, req.query.revision);
       const rows = await ctx.db
         .select()
         .from(renderJobs)
-        .where(eq(renderJobs.sessionId, session.id))
+        .where(
+          and(
+            eq(renderJobs.sessionId, session.id),
+            req.query.revision ? eq(renderJobs.revisionId, req.query.revision) : undefined,
+          ),
+        )
         .orderBy(desc(renderJobs.createdAt));
       const synced = await Promise.all(rows.map((r) => syncRenderJob(r)));
       return { renders: synced.map(toRenderJobDto) };

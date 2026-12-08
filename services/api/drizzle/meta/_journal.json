@@ -29,6 +29,13 @@
       "when": 1796706993063,
       "tag": "0003_cad_revision",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796707355901,
+      "tag": "0004_drawing_metadata",
+      "breakpoints": true
     }
   ]
 }

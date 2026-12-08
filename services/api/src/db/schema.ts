@@ -1,4 +1,4 @@
-import type { CadMetadata, CadOp } from '@spc/shared';
+import type { CadMetadata, CadOp, PersistedDrawing } from '@spc/shared';
 import { relations } from 'drizzle-orm';
 import {
   boolean,
@@ -185,6 +185,7 @@ export const cadExports = pgTable('cad_exports', {
   purpose: text('purpose', { enum: ['permit', 'fabrication'] }).notNull(),
   fileKey: text('file_key').notNull(),
   revisionId: text('revision_id'),
+  drawing: jsonb('drawing').$type<PersistedDrawing>(),
   createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });

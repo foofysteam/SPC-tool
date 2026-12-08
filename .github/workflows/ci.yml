@@ -34,12 +34,16 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
-      - name: Verify the API migrates and boots against real Postgres
+      - name: Verify fresh and foundation-upgrade databases on Postgres
         working-directory: services/api
         env:
           DATABASE_URL: postgres://spc:spc@localhost:5432/spc
           NODE_ENV: test
-        run: pnpm exec tsx scripts/db-smoke.ts
+        run: |
+          pnpm exec tsx scripts/db-smoke.ts
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE spc_upgrade'
+          DATABASE_URL=postgres://spc:spc@localhost:5432/spc_upgrade \
+            pnpm exec tsx scripts/db-smoke.ts --from-foundation
 
   tauri-check:
     # Compiles the Rust shell (keychain commands). Needs the Linux WebKit toolchain.
@@ -79,3 +83,17 @@ jobs:
       - name: Run PDF, CAD, 2D sheet, and Cycles render tests
         working-directory: services/compute
         run: pytest -v
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Verify Fastify and the real OCCT worker agree on CAD and drawing contracts
+        run: |
+          (cd services/compute && exec python -m spc_compute.server --port 8100) &
+          worker=$!
+          trap 'kill "$worker" 2>/dev/null || true' EXIT
+          curl --retry 20 --retry-delay 1 --retry-connrefused --fail --silent http://127.0.0.1:8100/health
+          SPC_CAD_TEST_WORKER_URL=http://127.0.0.1:8100 \
+            pnpm --filter @spc/api exec vitest run test/cad-compute-contract.test.ts
