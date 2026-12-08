@@ -71,7 +71,9 @@ jobs:
       - name: Install Blender and OpenCascade / Font system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender fonts-dejavu-core libgl1 libglu1-mesa libxrender1 libxi6 libxkbcommon0 libegl1
+          # Distro Blender uses system Python; the CAD worker's pip NumPy is not visible to it.
+          sudo apt-get install -y blender python3-numpy fonts-dejavu-core libgl1 libglu1-mesa libxrender1 libxi6 libxkbcommon0 libegl1
+          blender --background --factory-startup --python-exit-code 1 --python-expr 'import numpy'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

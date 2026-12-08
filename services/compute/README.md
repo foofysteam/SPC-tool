@@ -20,4 +20,6 @@ python -m spc_compute.server --host 127.0.0.1 --port 8100
 
 Point both `COMPUTE_WORKER_URL` (PDF) and `CAD_COMPUTE_URL` (CAD and renders) at `http://127.0.0.1:8100`; see the API environment example. Keep the worker bound to a private network. Blender is a separate dependency; `/health` reports whether it is available.
 
+For the Ubuntu-packaged Blender, install `blender` and `python3-numpy`: the glTF importer uses Blender's system Python, not the compute worker's virtual environment. Check that Blender can import NumPy with `blender --background --factory-startup --python-exit-code 1 --python-expr 'import numpy'`.
+
 Run `pytest` in a separate terminal. PDF also supports standalone extraction through `python -m spc_compute.cli pdf-ingest --input brandbook.pdf --pages 1,2`; if `COMPUTE_WORKER_URL` is unset the API uses that CLI.
