@@ -1,5 +1,5 @@
 import { DEFAULT_KB_CATALOG, type AssetDto, type ConceptDto, type DfmReport } from '@spc/shared';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ConceptWorkspace } from './ConceptWorkspace';
@@ -140,6 +140,24 @@ it('keeps entered dimensions until a deliberate keyboard-created estimate is app
       dimensionSource: { kind: 'manual' },
     }),
   );
+});
+
+it('retries a broken site photo even if the signer returns the same link', async () => {
+  const user = userEvent.setup();
+  mockProject([photo]);
+  render(view);
+  await user.click(screen.getByRole('tab', { name: /site scale/i }));
+  const preview = await screen.findByRole('img', { name: /site reference/i });
+  const length = screen.getByRole('spinbutton', { name: /reference length/i });
+  await user.type(length, '500');
+  fireEvent.error(preview);
+  expect(screen.getByRole('alert')).toHaveTextContent('Site photo preview unavailable');
+  await user.click(screen.getByRole('button', { name: 'Refresh photo link' }));
+  expect(await screen.findByRole('img', { name: /site reference/i })).toHaveAttribute(
+    'src',
+    photo.signedUrl,
+  );
+  expect(length).toHaveValue(500);
 });
 
 it('rejects invalid PDFs at the chooser and keeps saved extraction separate from pending page selection', async () => {

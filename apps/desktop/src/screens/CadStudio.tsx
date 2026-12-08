@@ -32,6 +32,7 @@ const CAMERAS: [CameraPreset, string][] = [
 
 type Load<T> = { value?: T; loading: boolean; issue?: string };
 const LOADING = { loading: true };
+type EditorTab = 'edit' | 'materials';
 
 function message(error: unknown, fallback: string) {
   if (error instanceof ApiRequestError) {
@@ -73,6 +74,7 @@ export function CadStudio({
   const [sample, setSample] = useState('');
   const [mutation, setMutation] = useState<string>();
   const [failure, setFailure] = useState<string>();
+  const [editor, setEditor] = useState<EditorTab>('edit');
   const [attempt, setAttempt] = useState(0);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const active =
@@ -301,7 +303,7 @@ export function CadStudio({
               ))}
             </select>
           </label>
-          <div className="sc-revision">
+          <div className="sc-revision" aria-live="polite">
             <strong>Saved revision</strong>
             <small>
               {active.ops.length} {active.ops.length === 1 ? 'edit' : 'edits'} ·{' '}
@@ -322,6 +324,8 @@ export function CadStudio({
           session={active}
           canWrite={canWrite}
           view={view}
+          editor={editor}
+          onEditorChange={setEditor}
           busy={!!mutation}
           onApply={(ops) =>
             revise('Rebuilding and saving model…', () =>
@@ -340,12 +344,16 @@ function RevisionWorkspace({
   session,
   view,
   canWrite,
+  editor,
+  onEditorChange,
   busy,
   onApply,
 }: {
   session: CadSessionDto;
   view: 'cad' | 'outputs';
   canWrite: boolean;
+  editor: EditorTab;
+  onEditorChange: (editor: EditorTab) => void;
   busy: boolean;
   onApply: (ops: CadOp[]) => Promise<boolean>;
 }) {
@@ -354,7 +362,6 @@ function RevisionWorkspace({
   const [face, setFace] = useState<string | null>(null);
   const [camera, setCamera] = useState<CameraPreset>('three_quarter');
   const [cameraTick, setCameraTick] = useState(0);
-  const [editor, setEditor] = useState<'edit' | 'materials'>('edit');
   const [output, setOutput] = useState<'drawings' | 'renders'>('drawings');
   const [binaryIssue, setBinaryIssue] = useState<string>();
   const alive = useRef(false);
@@ -432,14 +439,14 @@ function RevisionWorkspace({
               <button
                 type="button"
                 aria-current={editor === 'edit' ? 'page' : undefined}
-                onClick={() => setEditor('edit')}
+                onClick={() => onEditorChange('edit')}
               >
                 Edit revision
               </button>
               <button
                 type="button"
                 aria-current={editor === 'materials' ? 'page' : undefined}
-                onClick={() => setEditor('materials')}
+                onClick={() => onEditorChange('materials')}
               >
                 Materials
               </button>

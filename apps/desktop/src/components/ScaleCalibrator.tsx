@@ -28,6 +28,7 @@ interface Props {
   onCalibrate: (input: ScaleCalibrationInput) => Promise<void>;
   onUseEstimate: (estimate: ScaleCalibrationResult) => void;
   onRefresh: () => void;
+  linksRevision: number;
   busy: boolean;
   saving: boolean;
 }
@@ -41,6 +42,7 @@ export function ScaleCalibrator({
   onCalibrate,
   onUseEstimate,
   onRefresh,
+  linksRevision,
   busy,
   saving,
 }: Props) {
@@ -58,11 +60,13 @@ export function ScaleCalibrator({
   const [samePlane, setSamePlane] = useState(false);
   const [drawings, setDrawings] = useState(false);
   const [natural, setNatural] = useState<{ width: number; height: number }>();
-  const [errorUrl, setErrorUrl] = useState<string>();
+  const [failedPreview, setFailedPreview] = useState<{ url: string; linksRevision: number }>();
   const [message, setMessage] = useState('');
   const [saveError, setSaveError] = useState(false);
 
-  const previewUnavailable = !asset.signedUrl || asset.signedUrl === errorUrl;
+  const previewUnavailable =
+    !asset.signedUrl ||
+    (asset.signedUrl === failedPreview?.url && linksRevision === failedPreview.linksRevision);
   const knownLengthMm = Number(length) * UNIT_TO_MM[unit];
   const width = natural?.width ?? asset.widthPx;
   const height = natural?.height ?? asset.heightPx;
@@ -236,7 +240,7 @@ export function ScaleCalibrator({
               if (naturalWidth && naturalHeight)
                 setNatural({ width: naturalWidth, height: naturalHeight });
             }}
-            onError={() => setErrorUrl(asset.signedUrl!)}
+            onError={() => setFailedPreview({ url: asset.signedUrl!, linksRevision })}
           />
           <button
             type="button"

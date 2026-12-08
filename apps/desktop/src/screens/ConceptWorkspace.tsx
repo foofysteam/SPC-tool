@@ -239,6 +239,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
   const [assets, setAssets] = useState<AssetDto[] | null>(null);
   const [assetError, setAssetError] = useState('');
   const [assetAttempt, setAssetAttempt] = useState(0);
+  const [linksRevision, setLinksRevision] = useState(0);
   const [assetsLoading, setAssetsLoading] = useState(true);
   const [concepts, setConcepts] = useState<ConceptDto[] | null>(null);
   const [galleryError, setGalleryError] = useState('');
@@ -318,7 +319,10 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     let ignore = false;
     authed((token) => assetsApi.list(token, projectId))
       .then(({ assets }) => {
-        if (!ignore) setAssets(assets.filter((asset) => asset.projectId === projectId));
+        if (!ignore) {
+          setAssets(assets.filter((asset) => asset.projectId === projectId));
+          setLinksRevision((n) => n + 1);
+        }
       })
       .catch((error: unknown) => {
         if (ignore) return;
@@ -928,6 +932,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                   <ScaleCalibrator
                     key={site.id}
                     asset={site}
+                    linksRevision={linksRevision}
                     busy={referenceLocked}
                     saving={referenceBusy === 'calibrate'}
                     materialLabel={material?.name}
