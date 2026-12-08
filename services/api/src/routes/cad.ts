@@ -1,7 +1,8 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { and, desc, eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import {
+  cadRevisionPreconditionSchema,
   createSampleSessionSchema,
   renderJobRequestSchema,
   sheetExportRequestSchema,
@@ -18,9 +19,43 @@ import { canAccessProject } from '../access';
 import type { AppContext } from '../app';
 import { audit } from '../audit';
 import { cadExports, cadSessions, projects, renderJobs } from '../db/schema';
-import { badRequest, notFound } from '../errors';
+import { AppError, badRequest, notFound } from '../errors';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const updateRevisionOpsSchema = updateOpsSchema.extend(cadRevisionPreconditionSchema.shape);
+const revisionSheetExportSchema = sheetExportRequestSchema.extend(
+  cadRevisionPreconditionSchema.shape,
+);
+const revisionRenderJobSchema = renderJobRequestSchema.extend(cadRevisionPreconditionSchema.shape);
+
+type CadSessionRow = typeof cadSessions.$inferSelect;
+
+function revisionArtifactKeys(projectId: string, sessionId: string) {
+  const prefix = `cad/${projectId}/${sessionId}/revisions/${randomUUID()}`;
+  return { currentStepKey: `${prefix}/model.step`, currentGlbKey: `${prefix}/model.glb` };
+}
+
+function revisionIdFor(row: CadSessionRow): string {
+  // Both immutable pointers are changed together. Legacy pointers also produce a stable token,
+  // so existing sessions can be opened and rebuilt without rewriting their stored artifacts.
+  return createHash('sha256')
+    .update(JSON.stringify([row.id, row.currentStepKey, row.currentGlbKey]))
+    .digest('hex');
+}
+
+function staleRevision(): AppError {
+  return new AppError(
+    409,
+    'stale_cad_revision',
+    'CAD revision changed. Reload the session and retry.',
+  );
+}
+
+function requireRevision(row: CadSessionRow, expectedRevision: string): string {
+  const id = revisionIdFor(row);
+  if (id !== expectedRevision) throw staleRevision();
+  return id;
+}
 
 function buildAppliedMaterialsMap(metadata: CadMetadata): Record<string, Record<string, unknown>> {
   const existing = (
@@ -45,18 +80,20 @@ function buildAppliedMaterialsMap(metadata: CadMetadata): Record<string, Record<
   return map;
 }
 
-function toCadSessionDto(row: typeof cadSessions.$inferSelect): CadSessionDto {
+function toCadSessionDto(row: CadSessionRow): CadSessionDto {
   const base = `/v1/projects/${row.projectId}/cad/sessions/${row.id}`;
+  const revisionId = revisionIdFor(row);
   return {
     id: row.id,
     projectId: row.projectId,
+    revisionId,
     name: row.name,
     sourceFilename: row.sourceFilename,
     sourceSha256: row.sourceSha256,
     ops: row.ops,
     metadata: row.metadata,
-    glbUrl: `${base}/glb`,
-    stepUrl: `${base}/step`,
+    glbUrl: `${base}/glb?revision=${revisionId}`,
+    stepUrl: `${base}/step?revision=${revisionId}`,
     sourceStepUrl: `${base}/source-step`,
     createdBy: row.createdBy,
     createdAt: row.createdAt.toISOString(),
@@ -69,6 +106,7 @@ function toCadExportDto(row: typeof cadExports.$inferSelect): CadExportDto {
     id: row.id,
     sessionId: row.sessionId,
     projectId: row.projectId,
+    revisionId: row.revisionId,
     format: row.format,
     filename: row.filename,
     projection: row.projection,
@@ -88,6 +126,7 @@ function toRenderJobDto(row: typeof renderJobs.$inferSelect): RenderJobDto {
     id: row.id,
     sessionId: row.sessionId,
     projectId: row.projectId,
+    revisionId: row.revisionId,
     preset: row.preset as RenderPreset,
     width: row.width,
     height: row.height,
@@ -105,6 +144,33 @@ function toRenderJobDto(row: typeof renderJobs.$inferSelect): RenderJobDto {
 }
 
 export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
+  async function discardUnpublishedArtifacts(keys: string[]) {
+    const results = await Promise.allSettled(keys.map((key) => ctx.storage.deleteObject(key)));
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        app.log.warn({ err: result.reason }, 'Could not discard unpublished CAD artifact');
+      }
+    }
+  }
+
+  async function writeUnpublishedArtifacts(artifacts: Array<[key: string, bytes: Buffer]>) {
+    try {
+      for (const [key, bytes] of artifacts) await ctx.storage.put(key, bytes);
+    } catch (error) {
+      await discardUnpublishedArtifacts(artifacts.map(([key]) => key));
+      throw error;
+    }
+  }
+
+  function verifyArtifactRevision(row: CadSessionRow, requested: unknown) {
+    // Keep unversioned download URLs working for existing consumers.
+    if (requested === undefined) return;
+    requireRevision(
+      row,
+      ctx.parse(cadRevisionPreconditionSchema.shape.expectedRevision, requested),
+    );
+  }
+
   async function requireProject(
     projectId: string,
     reqUser: NonNullable<Parameters<typeof canAccessProject>[1]>,
@@ -205,12 +271,13 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
       const ingested = await ctx.compute.ingestStep(input.filename, stepBuf);
       const sessionId = randomUUID();
       const sourceStepKey = `cad/${project.id}/${sessionId}/source.step`;
-      const currentStepKey = `cad/${project.id}/${sessionId}/current.step`;
-      const currentGlbKey = `cad/${project.id}/${sessionId}/current.glb`;
+      const keys = revisionArtifactKeys(project.id, sessionId);
 
-      await ctx.storage.put(sourceStepKey, stepBuf);
-      await ctx.storage.put(currentStepKey, stepBuf);
-      await ctx.storage.put(currentGlbKey, ingested.glb);
+      await writeUnpublishedArtifacts([
+        [sourceStepKey, stepBuf],
+        [keys.currentStepKey, stepBuf],
+        [keys.currentGlbKey, ingested.glb],
+      ]);
 
       const [created] = await ctx.db
         .insert(cadSessions)
@@ -221,8 +288,7 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
           sourceFilename: input.filename,
           sourceSha256: ingested.sourceSha256,
           sourceStepKey,
-          currentStepKey,
-          currentGlbKey,
+          ...keys,
           ops: [],
           metadata: ingested.metadata,
           createdBy: req.auth!.user.id,
@@ -252,12 +318,13 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
       const sample = await ctx.compute.generateSample(input.sampleId);
       const sessionId = randomUUID();
       const sourceStepKey = `cad/${project.id}/${sessionId}/source.step`;
-      const currentStepKey = `cad/${project.id}/${sessionId}/current.step`;
-      const currentGlbKey = `cad/${project.id}/${sessionId}/current.glb`;
+      const keys = revisionArtifactKeys(project.id, sessionId);
 
-      await ctx.storage.put(sourceStepKey, sample.step);
-      await ctx.storage.put(currentStepKey, sample.step);
-      await ctx.storage.put(currentGlbKey, sample.glb);
+      await writeUnpublishedArtifacts([
+        [sourceStepKey, sample.step],
+        [keys.currentStepKey, sample.step],
+        [keys.currentGlbKey, sample.glb],
+      ]);
 
       const [created] = await ctx.db
         .insert(cadSessions)
@@ -268,8 +335,7 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
           sourceFilename: sample.filename,
           sourceSha256: sample.sourceSha256,
           sourceStepKey,
-          currentStepKey,
-          currentGlbKey,
+          ...keys,
           ops: [],
           metadata: sample.metadata,
           createdBy: req.auth!.user.id,
@@ -299,12 +365,13 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
     },
   );
 
-  app.get<{ Params: { id: string; sessionId: string } }>(
+  app.get<{ Params: { id: string; sessionId: string }; Querystring: { revision?: string } }>(
     '/projects/:id/cad/sessions/:sessionId/glb',
     { preHandler: ctx.requirePermission('cad:read') },
     async (req, reply) => {
       const project = await requireProject(req.params.id, req.auth!.user);
       const session = await requireSession(project.id, req.params.sessionId);
+      verifyArtifactRevision(session, req.query.revision);
       const buf = await ctx.storage.get(session.currentGlbKey);
       return reply
         .header('content-type', 'model/gltf-binary')
@@ -313,17 +380,19 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
     },
   );
 
-  app.get<{ Params: { id: string; sessionId: string } }>(
+  app.get<{ Params: { id: string; sessionId: string }; Querystring: { revision?: string } }>(
     '/projects/:id/cad/sessions/:sessionId/step',
     { preHandler: ctx.requirePermission('cad:read') },
     async (req, reply) => {
       const project = await requireProject(req.params.id, req.auth!.user);
       const session = await requireSession(project.id, req.params.sessionId);
+      verifyArtifactRevision(session, req.query.revision);
       const buf = await ctx.storage.get(session.currentStepKey);
       const safeName = session.name.replace(/[^a-zA-Z0-9_-]/g, '_');
       return reply
         .header('content-type', 'application/step')
         .header('content-disposition', `attachment; filename="${safeName}-modified.step"`)
+        .header('cache-control', 'no-store')
         .send(buf);
     },
   );
@@ -348,7 +417,8 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
     async (req) => {
       const project = await requireProject(req.params.id, req.auth!.user);
       const session = await requireSession(project.id, req.params.sessionId);
-      const input = ctx.parse(updateOpsSchema, req.body);
+      const input = ctx.parse(updateRevisionOpsSchema, req.body);
+      requireRevision(session, input.expectedRevision);
 
       const opsWithIds = input.ops.map((op, i) => ({
         ...op,
@@ -358,28 +428,46 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
       const sourceStep = await ctx.storage.get(session.sourceStepKey);
       const rebuilt = await ctx.compute.rebuildCad(sourceStep, opsWithIds);
 
-      await ctx.storage.put(session.currentStepKey, rebuilt.step);
-      await ctx.storage.put(session.currentGlbKey, rebuilt.glb);
+      const keys = revisionArtifactKeys(project.id, session.id);
+      await writeUnpublishedArtifacts([
+        [keys.currentStepKey, rebuilt.step],
+        [keys.currentGlbKey, rebuilt.glb],
+      ]);
 
-      const [updated] = await ctx.db
-        .update(cadSessions)
-        .set({
-          ops: opsWithIds,
-          metadata: rebuilt.metadata,
-          updatedAt: new Date(),
-        })
-        .where(eq(cadSessions.id, session.id))
-        .returning();
-
-      await audit(ctx.db, {
-        actorId: req.auth!.user.id,
-        action: 'cad.session.rebuild',
-        targetType: 'cad_session',
-        targetId: session.id,
-        metadata: { projectId: project.id, opsCount: opsWithIds.length },
+      // On an unknown commit outcome, keep the artifacts: the database may have published them.
+      const updated = await ctx.db.transaction(async (tx) => {
+        const [published] = await tx
+          .update(cadSessions)
+          .set({ ...keys, ops: opsWithIds, metadata: rebuilt.metadata, updatedAt: new Date() })
+          .where(
+            and(
+              eq(cadSessions.id, session.id),
+              eq(cadSessions.projectId, project.id),
+              eq(cadSessions.currentStepKey, session.currentStepKey),
+              eq(cadSessions.currentGlbKey, session.currentGlbKey),
+            ),
+          )
+          .returning();
+        if (!published) return undefined;
+        await audit(tx, {
+          actorId: req.auth!.user.id,
+          action: 'cad.session.rebuild',
+          targetType: 'cad_session',
+          targetId: session.id,
+          metadata: {
+            projectId: project.id,
+            opsCount: opsWithIds.length,
+            revisionId: revisionIdFor(published),
+          },
+        });
+        return published;
       });
+      if (!updated) {
+        await discardUnpublishedArtifacts(Object.values(keys));
+        throw staleRevision();
+      }
 
-      return { session: toCadSessionDto(updated ?? session) };
+      return { session: toCadSessionDto(updated) };
     },
   );
 
@@ -404,7 +492,8 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
     async (req, reply) => {
       const project = await requireProject(req.params.id, req.auth!.user);
       const session = await requireSession(project.id, req.params.sessionId);
-      const input = ctx.parse(sheetExportRequestSchema, req.body ?? {});
+      const { expectedRevision, ...input } = ctx.parse(revisionSheetExportSchema, req.body ?? {});
+      const revisionId = requireRevision(session, expectedRevision);
 
       const currentStep = await ctx.storage.get(session.currentStepKey);
       const appliedMaterials = buildAppliedMaterialsMap(session.metadata);
@@ -434,6 +523,7 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
           sheetSize: options.sheetSize,
           purpose: options.purpose,
           fileKey,
+          revisionId,
           createdBy: req.auth!.user.id,
         })
         .returning();
@@ -501,7 +591,8 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
     async (req, reply) => {
       const project = await requireProject(req.params.id, req.auth!.user);
       const session = await requireSession(project.id, req.params.sessionId);
-      const input = ctx.parse(renderJobRequestSchema, req.body ?? {});
+      const input = ctx.parse(revisionRenderJobSchema, req.body ?? {});
+      const revisionId = requireRevision(session, input.expectedRevision);
 
       const glbBuf = await ctx.storage.get(session.currentGlbKey);
       const appliedMaterials = buildAppliedMaterialsMap(session.metadata);
@@ -539,6 +630,7 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
           cacheHit: submitted.cached,
           error: submitted.error,
           imageKey,
+          revisionId,
           createdBy: req.auth!.user.id,
           startedAt: submitted.status === 'queued' ? null : new Date(),
           finishedAt: submitted.status === 'completed' ? new Date() : null,

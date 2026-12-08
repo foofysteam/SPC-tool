@@ -111,6 +111,12 @@ export const updateOpsSchema = z.object({
 });
 export type UpdateOpsInput = z.infer<typeof updateOpsSchema>;
 
+/** Add to a CAD write request to pin it to the session snapshot shown in the UI. */
+export const cadRevisionPreconditionSchema = z.object({
+  expectedRevision: z.string().min(1).max(128),
+});
+export type CadRevisionPrecondition = z.infer<typeof cadRevisionPreconditionSchema>;
+
 export const createSampleSessionSchema = z.object({
   sampleId: z.enum(['channel_sign_plate', 'layered_lightbox', 'mounting_bracket']),
   name: z.string().min(1).max(160).optional(),
@@ -187,6 +193,7 @@ export interface CadMetadata {
 export interface CadSessionDto {
   id: string;
   projectId: string;
+  revisionId: string;
   name: string;
   sourceFilename: string;
   sourceSha256: string;
@@ -227,6 +234,8 @@ export interface CadExportDto {
   id: string;
   sessionId: string;
   projectId: string;
+  /** Null for sheets created before revision tracking. */
+  revisionId: string | null;
   format: SheetExportFormat;
   filename: string;
   projection: SheetProjection;
@@ -257,6 +266,8 @@ export interface RenderJobDto {
   id: string;
   sessionId: string;
   projectId: string;
+  /** Null for renders created before revision tracking. */
+  revisionId: string | null;
   preset: RenderPreset;
   width: number;
   height: number;

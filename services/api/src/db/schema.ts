@@ -184,6 +184,7 @@ export const cadExports = pgTable('cad_exports', {
   sheetSize: text('sheet_size', { enum: ['A3', 'A2', 'A1', 'ANSI_C', 'ANSI_D'] }).notNull(),
   purpose: text('purpose', { enum: ['permit', 'fabrication'] }).notNull(),
   fileKey: text('file_key').notNull(),
+  revisionId: text('revision_id'),
   createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
@@ -211,6 +212,7 @@ export const renderJobs = pgTable('render_jobs', {
   cacheHit: boolean('cache_hit').notNull().default(false),
   error: text('error'),
   imageKey: text('image_key'),
+  revisionId: text('revision_id'),
   createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   startedAt: timestamp('started_at', { withTimezone: true }),

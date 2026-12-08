@@ -1,7 +1,22 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import type { CadMetadata, CadOp, MaterialProfileDto, SampleStepDto } from '@spc/shared';
+import { eq } from 'drizzle-orm';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type {
+  CadMetadata,
+  CadOp,
+  CadSessionDto,
+  MaterialProfileDto,
+  SampleStepDto,
+} from '@spc/shared';
 import type { ComputeClient, ComputeRenderJob } from '../src/compute-client';
+import { cadExports, cadSessions, renderJobs } from '../src/db/schema';
+import { LocalPrivateStorageDriver } from '../src/storage';
 import { createTestEnv, type TestEnv } from './helpers';
+
+function deferred() {
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => (release = resolve));
+  return { ready, release };
+}
 
 function makeFakeCompute(): {
   client: ComputeClient;
@@ -17,7 +32,8 @@ function makeFakeCompute(): {
       {
         partId: 'part_0',
         name: 'Cabinet',
-        materialId: 'powder_coat_black',
+        materialId:
+          ops.find((op) => op.type === 'material_swap')?.materialId ?? 'powder_coat_black',
         volumeMm3: 100000,
         surfaceAreaMm2: 40000,
         bbox: { min: [0, 0, 0], max: [600, 80, 240], size: [600, 80, 240] },
@@ -167,9 +183,10 @@ let orgB: string;
 let projA: string;
 let projB: string;
 const fake = makeFakeCompute();
+const storage = new LocalPrivateStorageDriver(':memory:', 'tests-only', 'http://localhost');
 
 beforeAll(async () => {
-  env = await createTestEnv({}, { computeClient: fake.client });
+  env = await createTestEnv({}, { computeClient: fake.client, storage });
   orgA = (
     await env.api(env.adminToken, 'POST', '/v1/admin/orgs', { name: 'Org A', kind: 'client' })
   ).json.org.id;
@@ -192,6 +209,271 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await env.close();
+});
+
+async function createSample(): Promise<{ base: string; session: CadSessionDto }> {
+  const sessions = `/v1/projects/${projA}/cad/sessions`;
+  const response = await env.api(env.adminToken, 'POST', `${sessions}/sample`, {
+    sampleId: 'layered_lightbox',
+  });
+  expect(response.status).toBe(201);
+  const session: CadSessionDto = response.json.session;
+  return { base: `${sessions}/${session.id}`, session };
+}
+
+function artifact(url: string) {
+  return env.app.inject({ url, headers: { authorization: `Bearer ${env.adminToken}` } });
+}
+
+describe('CAD revision isolation', () => {
+  const scale: CadOp = { type: 'scale', mode: 'uniform', factor: 2 };
+
+  it('does not publish either rebuilt artifact when the second write fails, and accepts a retry', async () => {
+    const { base, session } = await createSample();
+    const [before] = await env.handle.db
+      .select()
+      .from(cadSessions)
+      .where(eq(cadSessions.id, session.id));
+    const originalPut = storage.putObject.bind(storage);
+    const attemptedKeys: string[] = [];
+    const put = vi.spyOn(storage, 'putObject').mockImplementation(async (key, bytes) => {
+      attemptedKeys.push(key);
+      if (key.endsWith('.glb')) throw new Error('injected GLB write failure');
+      return originalPut(key, bytes);
+    });
+
+    try {
+      const failed = await env.api(env.adminToken, 'POST', `${base}/ops`, {
+        expectedRevision: session.revisionId,
+        ops: [scale],
+      });
+      expect(failed.status).toBe(500);
+      expect(attemptedKeys).toHaveLength(2);
+      const current = await env.api(env.adminToken, 'GET', base);
+      expect(current.json.session).toEqual(session);
+      expect((await artifact(session.stepUrl)).body).not.toContain('|OPS:');
+      expect((await artifact(session.glbUrl)).body).toBe('glTF-SAMPLE');
+      expect(await storage.headObject(attemptedKeys[0]!)).toBeNull();
+    } finally {
+      put.mockRestore();
+    }
+
+    const retry = await env.api(env.adminToken, 'POST', `${base}/ops`, {
+      expectedRevision: session.revisionId,
+      ops: [scale],
+    });
+    expect(retry.status).toBe(200);
+    expect(retry.json.session.revisionId).not.toBe(session.revisionId);
+    expect((await artifact(retry.json.session.stepUrl)).body).toContain('|OPS:1');
+    expect((await artifact(retry.json.session.glbUrl)).body).toBe('glTF-REBUILT-1');
+    expect((await storage.getObject(before!.currentStepKey))?.toString()).not.toContain('|OPS:');
+    expect((await storage.getObject(before!.currentGlbKey))?.toString()).toBe('glTF-SAMPLE');
+    expect((await artifact(session.stepUrl)).statusCode).toBe(409);
+    expect((await artifact(session.glbUrl)).statusCode).toBe(409);
+  });
+
+  it('publishes exactly one of two saves that computed from the same revision', async () => {
+    const { base, session } = await createSample();
+    const firstStarted = deferred();
+    const resumeFirst = deferred();
+    const originalRebuild = fake.client.rebuildCad.bind(fake.client);
+    const rebuild = vi.spyOn(fake.client, 'rebuildCad').mockImplementation(async (source, ops) => {
+      if (ops.length === 1) {
+        firstStarted.release();
+        await resumeFirst.ready;
+      }
+      return originalRebuild(source, ops);
+    });
+    const write = vi.spyOn(storage, 'putObject');
+    const first = env.api(env.adminToken, 'POST', `${base}/ops`, {
+      expectedRevision: session.revisionId,
+      ops: [scale],
+    });
+
+    try {
+      await firstStarted.ready;
+      const second = await env.api(env.adminToken, 'POST', `${base}/ops`, {
+        expectedRevision: session.revisionId,
+        ops: [scale, { type: 'material_swap', partId: 'part_0', materialId: 'satin_brass' }],
+      });
+      expect(second.status).toBe(200);
+      resumeFirst.release();
+      const losing = await first;
+      expect(losing).toMatchObject({
+        status: 409,
+        json: { error: { code: 'stale_cad_revision' } },
+      });
+      const current = await env.api(env.adminToken, 'GET', base);
+      expect(current.json.session).toEqual(second.json.session);
+      expect(current.json.session.metadata.parts[0].materialId).toBe('satin_brass');
+      expect((await artifact(current.json.session.stepUrl)).body).toContain('|OPS:2');
+      expect((await artifact(current.json.session.glbUrl)).body).toBe('glTF-REBUILT-2');
+      const writtenKeys = write.mock.calls.map(([key]) => key);
+      expect(new Set(writtenKeys).size).toBe(4);
+      expect(await Promise.all(writtenKeys.map((key) => storage.headObject(key)))).toEqual([
+        expect.any(Object),
+        expect.any(Object),
+        null,
+        null,
+      ]);
+      expect(
+        await env.api(env.adminToken, 'POST', `${base}/ops`, {
+          expectedRevision: session.revisionId,
+          ops: [scale],
+        }),
+      ).toMatchObject({ status: 409 });
+      expect(rebuild).toHaveBeenCalledTimes(2);
+    } finally {
+      resumeFirst.release();
+      await first;
+      rebuild.mockRestore();
+      write.mockRestore();
+    }
+  });
+
+  it('pins sheet STEP, render GLB, materials, and output IDs across an intervening rebuild', async () => {
+    const { base, session } = await createSample();
+    for (const kind of ['ops', 'sheets', 'renders']) {
+      expect(await env.api(env.adminToken, 'POST', `${base}/${kind}`, { ops: [] })).toMatchObject({
+        status: 400,
+      });
+    }
+    const pin = await env.api(env.adminToken, 'POST', `${base}/ops`, {
+      expectedRevision: session.revisionId,
+      ops: [{ type: 'material_swap', partId: 'part_0', materialId: 'satin_brass' }],
+    });
+    expect(pin.status).toBe(200);
+
+    const pinned: CadSessionDto = pin.json.session;
+    const [snapshot] = await env.handle.db
+      .select()
+      .from(cadSessions)
+      .where(eq(cadSessions.id, session.id));
+    const inputsReading = deferred();
+    const resumeReads = deferred();
+    let blocked = 0;
+    const originalGet = storage.getObject.bind(storage);
+    const get = vi.spyOn(storage, 'getObject').mockImplementation(async (key) => {
+      if (key === snapshot!.currentStepKey || key === snapshot!.currentGlbKey) {
+        if (++blocked === 2) inputsReading.release();
+        await resumeReads.ready;
+      }
+      return originalGet(key);
+    });
+    const exportSheet = vi.spyOn(fake.client, 'exportSheet');
+    const submitRender = vi.spyOn(fake.client, 'submitRender');
+    const paths = { sheets: `${base}/sheets`, renders: `${base}/renders` };
+    const sheet = env.api(env.adminToken, 'POST', paths.sheets, {
+      expectedRevision: pinned.revisionId,
+      format: 'svg',
+      revision: 'B',
+    });
+    const render = env.api(env.adminToken, 'POST', paths.renders, {
+      expectedRevision: pinned.revisionId,
+    });
+
+    try {
+      await inputsReading.ready;
+      const latest = await env.api(env.adminToken, 'POST', `${base}/ops`, {
+        expectedRevision: pinned.revisionId,
+        ops: [scale, { type: 'material_swap', partId: 'part_0', materialId: 'brushed_aluminum' }],
+      });
+      expect(latest.status).toBe(200);
+      resumeReads.release();
+
+      const [sheetResponse, renderResponse] = await Promise.all([sheet, render]);
+      expect(sheetResponse).toMatchObject({
+        status: 201,
+        json: { export: { revisionId: pinned.revisionId } },
+      });
+      expect(renderResponse).toMatchObject({
+        status: 201,
+        json: { render: { revisionId: pinned.revisionId } },
+      });
+      expect(exportSheet).toHaveBeenCalledWith(
+        expect.any(Buffer),
+        { 'part:part_0': { materialId: 'satin_brass' } },
+        expect.objectContaining({ revision: 'B' }),
+      );
+      expect(exportSheet.mock.calls[0]![0].toString()).toContain('|OPS:1');
+      expect(submitRender).toHaveBeenCalledWith(
+        expect.objectContaining({
+          glb: Buffer.from('glTF-REBUILT-1'),
+          appliedMaterials: { 'part:part_0': { materialId: 'satin_brass' } },
+        }),
+      );
+      for (const path of Object.values(paths)) {
+        expect(
+          await env.api(env.adminToken, 'POST', path, { expectedRevision: pinned.revisionId }),
+        ).toMatchObject({ status: 409, json: { error: { code: 'stale_cad_revision' } } });
+      }
+      expect(exportSheet).toHaveBeenCalledTimes(1);
+      expect(submitRender).toHaveBeenCalledTimes(1);
+      const listedSheets = await env.api(env.adminToken, 'GET', paths.sheets);
+      const listedRenders = await env.api(env.adminToken, 'GET', paths.renders);
+      expect(listedSheets.json.exports).toMatchObject([{ revisionId: pinned.revisionId }]);
+      expect(listedRenders.json.renders).toMatchObject([
+        { revisionId: pinned.revisionId, status: 'completed' },
+      ]);
+      expect((await artifact(sheetResponse.json.export.downloadUrl)).statusCode).toBe(200);
+      expect((await artifact(listedRenders.json.renders[0].imageUrl)).statusCode).toBe(200);
+    } finally {
+      resumeReads.release();
+      await Promise.all([sheet, render]);
+      get.mockRestore();
+      exportSheet.mockRestore();
+      submitRender.mockRestore();
+    }
+  });
+
+  it('reads legacy session keys and leaves the provenance of legacy exports and renders unknown', async () => {
+    const { base, session } = await createSample();
+    const currentStepKey = `cad/${projA}/${session.id}/current.step`;
+    const currentGlbKey = `cad/${projA}/${session.id}/current.glb`;
+    await storage.putObject(currentStepKey, Buffer.from('old STEP'));
+    await storage.putObject(currentGlbKey, Buffer.from('old GLB'));
+    await env.handle.db
+      .update(cadSessions)
+      .set({ currentStepKey, currentGlbKey })
+      .where(eq(cadSessions.id, session.id));
+    await env.handle.db.insert(cadExports).values({
+      sessionId: session.id,
+      projectId: projA,
+      format: 'svg',
+      filename: 'legacy.svg',
+      projection: 'third_angle',
+      sheetSize: 'A3',
+      purpose: 'permit',
+      fileKey: 'legacy.svg',
+    });
+    await env.handle.db.insert(renderJobs).values({
+      sessionId: session.id,
+      projectId: projA,
+      computeJobId: 'legacy-render',
+      preset: 'hero_three_quarter',
+      status: 'completed',
+      width: 1280,
+      height: 720,
+      samples: 48,
+      imageKey: 'legacy.png',
+    });
+    const legacy = await env.api(env.adminToken, 'GET', base);
+    expect(legacy.json.session.revisionId).toEqual(expect.any(String));
+    expect((await artifact(legacy.json.session.stepUrl)).body).toBe('old STEP');
+    expect((await artifact(legacy.json.session.glbUrl)).body).toBe('old GLB');
+    const sheetList = await env.api(env.adminToken, 'GET', `${base}/sheets`);
+    const renderList = await env.api(env.adminToken, 'GET', `${base}/renders`);
+    expect(sheetList.json.exports).toMatchObject([{ revisionId: null }]);
+    expect(renderList.json.renders).toMatchObject([{ revisionId: null }]);
+    const rebuilt = await env.api(env.adminToken, 'POST', `${base}/ops`, {
+      expectedRevision: legacy.json.session.revisionId,
+      ops: [scale],
+    });
+    expect(rebuilt.status).toBe(200);
+    expect(rebuilt.json.session.revisionId).not.toBe(legacy.json.session.revisionId);
+    expect((await storage.getObject(currentStepKey))?.toString()).toBe('old STEP');
+    expect((await storage.getObject(currentGlbKey))?.toString()).toBe('old GLB');
+  });
 });
 
 describe('CAD sessions, ops replay, 2D sheets, and Cycles renders', () => {
@@ -280,7 +562,7 @@ describe('CAD sessions, ops replay, 2D sheets, and Cycles renders', () => {
       designer.tokens.accessToken,
       'POST',
       `/v1/projects/${projA}/cad/sessions/${sessionId}/ops`,
-      { ops },
+      { ops, expectedRevision: created.json.session.revisionId },
     );
     expect(rebuilt.status).toBe(200);
     expect(rebuilt.json.session.ops).toHaveLength(4);
@@ -324,7 +606,13 @@ describe('CAD sessions, ops replay, 2D sheets, and Cycles renders', () => {
       designer.tokens.accessToken,
       'POST',
       `/v1/projects/${projA}/cad/sessions/${sessionId}/sheets`,
-      { format: 'svg', projection: 'third_angle', sheetSize: 'A3', purpose: 'permit' },
+      {
+        format: 'svg',
+        projection: 'third_angle',
+        sheetSize: 'A3',
+        purpose: 'permit',
+        expectedRevision: rebuilt.json.session.revisionId,
+      },
     );
     expect(sheet.status).toBe(201);
     const exportId = sheet.json.export.id as string;
@@ -343,7 +631,13 @@ describe('CAD sessions, ops replay, 2D sheets, and Cycles renders', () => {
       designer.tokens.accessToken,
       'POST',
       `/v1/projects/${projA}/cad/sessions/${sessionId}/renders`,
-      { preset: 'hero_three_quarter', width: 960, height: 540, samples: 24 },
+      {
+        preset: 'hero_three_quarter',
+        width: 960,
+        height: 540,
+        samples: 24,
+        expectedRevision: rebuilt.json.session.revisionId,
+      },
     );
     expect(renderCreate.status).toBe(201);
     const renderJobId = renderCreate.json.render.id as string;
@@ -373,7 +667,13 @@ describe('CAD sessions, ops replay, 2D sheets, and Cycles renders', () => {
       designer.tokens.accessToken,
       'POST',
       `/v1/projects/${projA}/cad/sessions/${sessionId}/renders`,
-      { preset: 'front_ortho', width: 960, height: 540, samples: 24 },
+      {
+        preset: 'front_ortho',
+        width: 960,
+        height: 540,
+        samples: 24,
+        expectedRevision: rebuilt.json.session.revisionId,
+      },
     );
     const job2Id = render2.json.render.id as string;
     const cancelled = await env.api(
