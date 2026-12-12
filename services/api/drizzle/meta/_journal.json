@@ -8,6 +8,34 @@
       "when": 1796301184644,
       "tag": "0000_broad_skin",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796357754098,
+      "tag": "0001_hard_madame_masque",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796706814260,
+      "tag": "0002_glossy_psylocke",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796706993063,
+      "tag": "0003_cad_revision",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796707355901,
+      "tag": "0004_drawing_metadata",
+      "breakpoints": true
     }
   ]
 }

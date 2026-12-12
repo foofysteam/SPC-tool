@@ -14,8 +14,11 @@ describe('roles', () => {
     expect(hasPermission('client', 'users:manage')).toBe(false);
   });
 
-  it('clients can only read assigned projects', () => {
+  it('clients can only read assigned projects and cannot mutate CAD', () => {
     expect(hasPermission('client', 'projects:read-assigned')).toBe(true);
     expect(hasPermission('client', 'projects:read-all')).toBe(false);
+    expect(hasPermission('client', 'cad:read')).toBe(true);
+    expect(hasPermission('client', 'cad:write')).toBe(false);
+    expect(hasPermission('designer', 'cad:write')).toBe(true);
   });
 });

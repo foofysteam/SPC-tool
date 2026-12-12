@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "node dist/server.js",
@@ -15,11 +18,14 @@
   "dependencies": {
     "@electric-sql/pglite": "^0.3.0",
     "@fastify/cors": "^11.0.0",
+    "@google/genai": "^3.9.0",
     "@spc/shared": "workspace:*",
     "drizzle-orm": "^0.44.0",
     "fastify": "^5.5.0",
     "jose": "^6.0.0",
+    "openai": "^7.74.0",
     "pg": "^8.16.0",
+    "sharp": "^0.35.6",
     "zod": "^4.1.0"
   },
   "devDependencies": {
