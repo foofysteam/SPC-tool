@@ -14,7 +14,7 @@ SpaceCrafter Studio is a private desktop workspace for spatial branding. Open a 
 
 ## Prerequisites
 
-- Node >= 20 (see `.nvmrc`) and pnpm 10 (`corepack enable`)
+- Node.js 22.13 or newer (use `nvm use` for Node 22) and pnpm 10 (`corepack enable`)
 - Optional: Docker, for a real Postgres (`docker compose up -d`)
 - Optional: Rust toolchain + [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) to run the native shell
 
@@ -83,7 +83,7 @@ See `services/api/.env.example`, `apps/admin/.env.example`, `apps/desktop/.env.e
 
 ## Model router
 
-`services/api/src/model-router` routes supported image and text requests through configured provider adapters. `GET /v1/models/status` reports which providers have keys configured, not whether a request would succeed.
+`services/api/src/model-router` routes supported image and text requests through configured provider adapters. The Gemini and OpenAI image SDKs require Node.js 22 or newer. `GET /v1/models/status` reports which providers have keys configured, not whether a request would succeed.
 
 ## CI
 
