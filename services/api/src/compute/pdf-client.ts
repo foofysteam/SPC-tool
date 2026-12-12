@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pdfTableExtractionSchema } from '@spc/shared';
 import { z } from 'zod';
 import type { Config } from '../config';
 import { AppError } from '../errors';
@@ -17,6 +18,7 @@ const pageSchema = z.object({
   extractedColorsHex: z.array(z.string()),
   fonts: z.array(z.string()),
   imageCount: z.number().int().nonnegative(),
+  tableExtraction: pdfTableExtractionSchema.optional(),
 });
 const resultSchema = z.object({
   workerEngine: z.string().min(1).max(100),

@@ -1,9 +1,37 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { CadExportDto, CadSessionDto, RenderJobDto } from '@spc/shared';
-import { expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RenderQueuePanel } from './RenderQueuePanel';
 import { SheetExporterPanel } from './SheetExporterPanel';
+
+const dxf = vi.hoisted(() => ({
+  constructed: vi.fn(),
+  load: vi.fn(),
+  getLayers: vi.fn(),
+  showLayer: vi.fn(),
+  destroy: vi.fn(),
+  forceContextLoss: vi.fn(),
+  getRenderer: vi.fn(),
+}));
+
+vi.mock('dxf-viewer', () => ({
+  DxfViewer: class {
+    private canvas = document.createElement('canvas');
+
+    constructor(host: HTMLElement) {
+      dxf.constructed();
+      host.appendChild(this.canvas);
+    }
+
+    GetCanvas = () => this.canvas;
+    GetRenderer = dxf.getRenderer;
+    Load = dxf.load;
+    GetLayers = dxf.getLayers;
+    ShowLayer = dxf.showLayer;
+    Destroy = dxf.destroy;
+  },
+}));
 
 const written = { canWrite: true, busy: false };
 const session: CadSessionDto = {
@@ -152,6 +180,18 @@ it('previews drawing SVG as an image and supports retrying a failed download', a
   expect(await screen.findByText('Download requested.')).toBeInTheDocument();
 });
 
+it('does not report success or failure for a cancelled native Save As', async () => {
+  const props = sheetProps();
+  const onDownloadBinary = vi.fn(async () => false);
+  render(<SheetExporterPanel {...props} onDownloadBinary={onDownloadBinary} />);
+  const download = screen.getByRole('button', { name: /download lightbox.svg/i });
+  await userEvent.click(download);
+  await waitFor(() => expect(download).toBeEnabled());
+  expect(onDownloadBinary).toHaveBeenCalledOnce();
+  expect(screen.queryByText('Download requested.')).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
 it('keeps the last known queue visible when polling fails and allows reconnecting', async () => {
   const onRetryPoll = vi.fn(ok);
   const props = renderProps();
@@ -253,6 +293,154 @@ it('offers keyboard preview recovery to viewers without exposing export actions'
   expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the drawing preview');
   await user.keyboard('{Enter}');
   expect(props.onPreviewSvg).toHaveBeenCalledTimes(2);
+});
+
+describe('shop DXF preview', () => {
+  const shop = { ...drawing, id: 'shop-1', filename: 'shop.dxf', format: 'dxf' } as const;
+  const other = { ...shop, id: 'shop-2', filename: 'other.dxf' };
+  const bytes = new Uint8Array([0x44, 0x58, 0x46]).buffer;
+
+  function prepareViewer() {
+    vi.resetAllMocks();
+    dxf.getRenderer.mockReturnValue({ forceContextLoss: dxf.forceContextLoss });
+    dxf.getLayers.mockReturnValue([
+      { name: 'OUTLINE', displayName: 'OUTLINE', visible: true },
+      { name: 'HIDDEN', displayName: 'HIDDEN', visible: false },
+    ]);
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static override createObjectURL = vi.fn(() => 'blob:shop-preview');
+        static override revokeObjectURL = vi.fn();
+      },
+    );
+    return vi.fn(async (_row: CadExportDto) => bytes);
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('offers the viewer only for DXF rows with an available byte loader', () => {
+    const onLoadDxf = prepareViewer();
+    const props = { ...sheetProps(), exportsList: [drawing, shop] };
+    const view = render(<SheetExporterPanel {...props} />);
+    expect(screen.queryByRole('button', { name: 'Preview DXF shop.dxf' })).toBeNull();
+    view.rerender(<SheetExporterPanel {...props} onLoadDxf={onLoadDxf} />);
+    expect(screen.getByRole('button', { name: 'Preview lightbox.svg' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Preview DXF shop.dxf' })).toBeEnabled();
+    expect(onLoadDxf).not.toHaveBeenCalled();
+    expect(dxf.constructed).not.toHaveBeenCalled();
+  });
+
+  it('opens and toggles exported layers with the keyboard, then releases the viewer', async () => {
+    const onLoadDxf = prepareViewer();
+    const user = userEvent.setup();
+    const { unmount } = render(
+      <SheetExporterPanel
+        {...sheetProps()}
+        canWrite={false}
+        exportsList={[shop]}
+        onLoadDxf={onLoadDxf}
+      />,
+    );
+    await user.tab();
+    const preview = screen.getByRole('button', { name: 'Preview DXF shop.dxf' });
+    expect(preview).toHaveFocus();
+    await user.keyboard('{Enter}');
+    const outline = await screen.findByRole('checkbox', { name: 'OUTLINE' });
+    expect(preview).toHaveAttribute('aria-expanded', 'true');
+    expect(onLoadDxf).toHaveBeenCalledExactlyOnceWith(shop);
+    expect(URL.createObjectURL).toHaveBeenCalledWith(expect.any(Blob));
+    expect(dxf.load).toHaveBeenCalledWith({
+      url: 'blob:shop-preview',
+      workerFactory: expect.any(Function),
+    });
+    expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:shop-preview');
+    expect(screen.getByText(/not a CNC toolpath or production approval/i)).toBeVisible();
+    expect(outline).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'HIDDEN' })).not.toBeChecked();
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Download shop.dxf' })).toHaveFocus();
+    await user.tab();
+    expect(outline).toHaveFocus();
+    await user.keyboard(' ');
+    expect(outline).not.toBeChecked();
+    expect(dxf.showLayer).toHaveBeenCalledExactlyOnceWith('OUTLINE', false);
+    unmount();
+    expect(dxf.destroy).toHaveBeenCalledOnce();
+    expect(dxf.forceContextLoss).toHaveBeenCalledOnce();
+  });
+
+  it('recovers from private fetch and renderer errors without blocking the download', async () => {
+    const onLoadDxf = prepareViewer().mockRejectedValueOnce(new Error('private download URL'));
+    dxf.getRenderer.mockReturnValueOnce(null);
+    const user = userEvent.setup();
+    const props = { ...sheetProps(), exportsList: [shop] };
+    const { unmount } = render(<SheetExporterPanel {...props} onLoadDxf={onLoadDxf} />);
+    await user.click(screen.getByRole('button', { name: 'Preview DXF shop.dxf' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the DXF preview');
+    expect(screen.queryByText('private download URL')).toBeNull();
+    const retry = screen.getByRole('button', { name: 'Retry DXF preview' });
+    await user.click(retry);
+    expect(await screen.findByRole('alert')).toHaveTextContent('WebGL is unavailable');
+    expect(screen.getByRole('heading', { name: 'Shop DXF preview' })).toHaveFocus();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Download shop.dxf' }));
+    expect(props.onDownloadBinary).toHaveBeenCalledWith(shop.downloadUrl, shop.filename);
+    await user.click(screen.getByRole('button', { name: 'Retry DXF preview' }));
+    expect(await screen.findByRole('checkbox', { name: 'OUTLINE' })).toBeVisible();
+    unmount();
+  });
+
+  it('releases the worker input and renderer on a parse error or graphics context loss', async () => {
+    const onLoadDxf = prepareViewer();
+    dxf.load.mockRejectedValueOnce(new Error('invalid private drawing'));
+    const user = userEvent.setup();
+    const { container } = render(
+      <SheetExporterPanel {...sheetProps()} exportsList={[shop]} onLoadDxf={onLoadDxf} />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Preview DXF shop.dxf' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the DXF preview');
+    expect(screen.queryByText('invalid private drawing')).toBeNull();
+    expect(dxf.destroy).toHaveBeenCalledOnce();
+    expect(container.querySelector('canvas')).toBeNull();
+    expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:shop-preview');
+    await user.click(screen.getByRole('button', { name: 'Retry DXF preview' }));
+    const preview = await screen.findByRole('img', { name: /DXF model-space drawing/ });
+    const canvas = preview.querySelector('canvas');
+    expect(canvas).not.toBeNull();
+    fireEvent(canvas!, new Event('webglcontextlost'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('WebGL is unavailable');
+    expect(dxf.destroy).toHaveBeenCalledTimes(2);
+    expect(dxf.forceContextLoss).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('canvas')).toBeNull();
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a late response from replacement and cancels an active parse when closing', async () => {
+    let finishFetch!: (value: ArrayBuffer) => void;
+    const onLoadDxf = prepareViewer().mockImplementationOnce(
+      () => new Promise((resolve) => (finishFetch = resolve)),
+    );
+    dxf.load.mockImplementation(() => new Promise(() => {}));
+    const user = userEvent.setup();
+    render(
+      <SheetExporterPanel {...sheetProps()} exportsList={[shop, other]} onLoadDxf={onLoadDxf} />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Preview DXF shop.dxf' }));
+    expect(await screen.findByText('Loading DXF preview…')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Preview DXF other.dxf' }));
+    await waitFor(() => expect(dxf.load).toHaveBeenCalledOnce());
+    await act(async () => finishFetch(bytes));
+    expect(dxf.constructed).toHaveBeenCalledOnce();
+    expect(URL.createObjectURL).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole('button', { name: 'Close DXF preview other.dxf' }));
+    expect(screen.queryByText('Loading DXF preview…')).toBeNull();
+    expect(dxf.destroy).toHaveBeenCalledOnce();
+    expect(dxf.forceContextLoss).toHaveBeenCalledOnce();
+    expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:shop-preview');
+  });
 });
 
 it('shows worker progress only while samples are rendering and can retry a failed render', async () => {

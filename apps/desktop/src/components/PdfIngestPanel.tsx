@@ -1,5 +1,5 @@
 import { useId, useState, type FormEvent } from 'react';
-import type { AssetDto } from '@spc/shared';
+import type { AssetDto, PdfPageSummary } from '@spc/shared';
 
 const MAX_EXTRACT_PAGES = 12;
 export const MAX_CONCEPT_PDF_PAGES = 8;
@@ -19,6 +19,65 @@ function parsePages(value: string): number[] | null {
   const pages = tokens.map(Number);
   if (!pages.every((page) => Number.isSafeInteger(page) && page > 0)) return null;
   return [...new Set(pages)].sort((a, b) => a - b);
+}
+
+function PdfTables({ pages }: { pages: PdfPageSummary[] }) {
+  const unavailable: number[] = [];
+  const empty: number[] = [];
+  const shortened: number[] = [];
+  const tables = pages.flatMap(({ pageNumber, tableExtraction }) => {
+    if (tableExtraction?.status === 'unavailable') unavailable.push(pageNumber);
+    if (tableExtraction?.status !== 'complete') return [];
+    if (tableExtraction.truncated) shortened.push(pageNumber);
+    if (!tableExtraction.tables.length && !tableExtraction.truncated) empty.push(pageNumber);
+    return tableExtraction.tables.map((table, index) => ({ ...table, pageNumber, index }));
+  });
+  if (!tables.length && !unavailable.length && !empty.length && !shortened.length) return null;
+
+  const pageList = (numbers: number[]) =>
+    `page${numbers.length === 1 ? '' : 's'} ${numbers.join(', ')}`;
+  return (
+    <div>
+      <h4>Extracted tables</h4>
+      {!!unavailable.length && (
+        <p className="small muted">
+          Table extraction unavailable on {pageList(unavailable)}. Other page details are still
+          available.
+        </p>
+      )}
+      {!!empty.length && (
+        <p className="small muted">No supported tables detected on {pageList(empty)}.</p>
+      )}
+      {!!shortened.length && (
+        <p className="small muted">Table excerpts were shortened on {pageList(shortened)}.</p>
+      )}
+      {!!tables.length && (
+        <div
+          className="pdf-table-scroll"
+          role="region"
+          aria-label="Extracted PDF table rows"
+          tabIndex={0}
+        >
+          {tables.map(({ rows, pageNumber, index }) => (
+            <table key={`${pageNumber}-${index}`}>
+              <caption>
+                Page {pageNumber} · Table {index + 1}
+              </caption>
+              <tbody>
+                {rows.map((row, rowIndex) => (
+                  <tr key={rowIndex}>
+                    {row.map((cell, cellIndex) => (
+                      <td key={cellIndex}>{cell}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function PdfIngestPanel({ pdfAsset, assets, onIngest, onRefresh, busy, extracting }: Props) {
@@ -144,7 +203,7 @@ export function PdfIngestPanel({ pdfAsset, assets, onIngest, onRefresh, busy, ex
           </div>
           {pdf.brief?.warning && (
             <p className="small muted" role="status">
-              Model summary unavailable. The text and swatches below were extracted from the PDF.
+              Model summary unavailable. The details below were extracted from the PDF.
             </p>
           )}
           <div className="pdf-meta-grid">
@@ -178,6 +237,7 @@ export function PdfIngestPanel({ pdfAsset, assets, onIngest, onRefresh, busy, ex
               <p className="small muted">Source: {pdf.brief.extractedBy}</p>
             )}
           </div>
+          <PdfTables pages={pdf.pages} />
           {previewUnavailable && (
             <div className="concepts-error">
               <span role="alert">Some page previews are unavailable or their links expired.</span>{' '}

@@ -27,9 +27,14 @@ export function pngFixture(width = 4, height = 3): Buffer {
   ]);
 }
 
-export function pdfFixture(): Buffer {
+export function pdfFixture(withTable = false): Buffer {
   const text =
-    '0.8 0.1 0.2 rg 20 20 100 60 re f BT /F1 12 Tf 30 180 Td (Brand Book Spec: 2400mm x 600mm Halo Sign) Tj ET';
+    '0.8 0.1 0.2 rg 20 20 100 60 re f BT /F1 12 Tf 30 180 Td (Brand Book Spec: 2400mm x 600mm Halo Sign) Tj ET' +
+    (withTable
+      ? ' 0 g 20 210 200 60 re S 120 210 m 120 270 l S 20 240 m 220 240 l S' +
+        ' BT /F1 12 Tf 30 252 Td (Element) Tj ET BT /F1 12 Tf 130 252 Td (Finish) Tj ET' +
+        ' BT /F1 12 Tf 30 222 Td (Halo sign) Tj ET BT /F1 12 Tf 130 222 Td (Satin brass) Tj ET'
+      : '');
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',

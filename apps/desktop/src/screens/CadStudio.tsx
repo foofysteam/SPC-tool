@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   hasPermission,
   type CadExportDto,
@@ -15,9 +15,12 @@ import { MaterialsPanel } from '../components/studio/MaterialsPanel';
 import { OpsPanel } from '../components/studio/OpsPanel';
 import { RenderQueuePanel } from '../components/studio/RenderQueuePanel';
 import { SheetExporterPanel } from '../components/studio/SheetExporterPanel';
+import { StudioFilePicker } from '../components/StudioFilePicker';
 import type { CameraPreset } from '../components/Viewport';
 import { ViewportBoundary } from '../components/ViewportBoundary';
 import { ApiRequestError, cadApi } from '../lib/api';
+import { isNativeDesktop, revealLastSavedFile, saveBytes } from '../lib/desktop-files';
+import { useStudioPreference } from '../lib/use-studio-preference';
 import { useAuth } from '../state/auth';
 
 const Viewport = lazy(() => import('../components/Viewport'));
@@ -78,6 +81,8 @@ export function CadStudio({
   const [failure, setFailure] = useState<string>();
   const [stale, setStale] = useState(false);
   const [addingModel, setAddingModel] = useState(false);
+  const [intakeCompletions, setIntakeCompletions] = useState(0);
+  const focusedCompletion = useRef(0);
   const [editor, setEditor] = useState<EditorTab>('edit');
   const [attempt, setAttempt] = useState(0);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
@@ -85,11 +90,17 @@ export function CadStudio({
     sessions.value?.find((session) => session.id === selectedId) ?? sessions.value?.[0];
   const alive = useRef(false);
   const addModelButton = useRef<HTMLButtonElement>(null);
-  const stepChooser = useRef<HTMLInputElement>(null);
+  const stepChooser = useRef<{ focus: () => void }>(null);
 
   useEffect(() => {
     if (addingModel && view === 'cad') stepChooser.current?.focus();
   }, [addingModel, view]);
+
+  useLayoutEffect(() => {
+    if (focusedCompletion.current === intakeCompletions) return;
+    focusedCompletion.current = intakeCompletions;
+    if (view === 'cad') addModelButton.current?.focus();
+  }, [intakeCompletions, view]);
 
   useEffect(() => {
     alive.current = true;
@@ -161,10 +172,8 @@ export function CadStudio({
     }
   }
 
-  async function upload(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.currentTarget.files?.[0];
-    e.currentTarget.value = '';
-    if (!file) return;
+  async function upload(file: File) {
+    if (mutation) return;
     if (!/\.(step|stp)$/i.test(file.name) || !file.size || file.size > 50 * 1024 * 1024) {
       setFailure('Choose a non-empty .step or .stp file up to 50 MB.');
       return;
@@ -184,8 +193,8 @@ export function CadStudio({
 
   function finishIntake() {
     setAddingModel(false);
-    // Focus the persistent control after the new model and revision are shown.
-    requestAnimationFrame(() => addModelButton.current?.focus());
+    // Restore focus after React commits the persistent Add model control.
+    setIntakeCompletions((count) => count + 1);
   }
 
   const sampleId = sample || catalog.value?.[0]?.id || '';
@@ -212,17 +221,15 @@ export function CadStudio({
         <div className="sc-cad-intake">
           <section className="studio-card">
             <h3>Import a STEP model</h3>
-            <label>
-              <span className="muted small">STEP or STP · up to 50 MB</span>
-              <input
-                ref={stepChooser}
-                aria-label="Choose STEP file"
-                type="file"
-                accept=".step,.stp"
-                disabled={!!mutation}
-                onChange={(e) => void upload(e)}
-              />
-            </label>
+            <StudioFilePicker
+              ref={stepChooser}
+              label="Choose STEP file"
+              hint="STEP or STP · up to 50 MB"
+              kind="step"
+              accept=".step,.stp"
+              disabled={!!mutation}
+              onFile={upload}
+            />
           </section>
           <section className="studio-card">
             <h3>Try a sample model</h3>
@@ -405,10 +412,11 @@ function RevisionWorkspace({
   const authed = useAuth((s) => s.authed);
   const [part, setPart] = useState<string | null>(session.metadata.parts[0]?.partId ?? null);
   const [face, setFace] = useState<string | null>(null);
-  const [camera, setCamera] = useState<CameraPreset>('three_quarter');
+  const [camera, setCamera] = useStudioPreference('cameraPreset', 'three_quarter');
   const [cameraTick, setCameraTick] = useState(0);
-  const [output, setOutput] = useState<'drawings' | 'renders'>('drawings');
+  const [output, setOutput] = useStudioPreference('panelLayout', 'drawings');
   const [binaryIssue, setBinaryIssue] = useState<string>();
+  const [savedFile, setSavedFile] = useState<string>();
   const alive = useRef(false);
   useEffect(() => {
     alive.current = true;
@@ -421,13 +429,10 @@ function RevisionWorkspace({
     setBinaryIssue(undefined);
     try {
       const data = await authed((token) => cadApi.fetchBinary(path, token));
-      if (!alive.current) return;
-      const url = URL.createObjectURL(new Blob([data]));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      link.click();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      if (!alive.current) return false;
+      const saved = await saveBytes(filename, data);
+      if (saved && alive.current && isNativeDesktop()) setSavedFile(filename);
+      return saved;
     } catch (e) {
       throw new Error(message(e, 'Download failed. Please try again.'));
     }
@@ -451,6 +456,22 @@ function RevisionWorkspace({
         <p role="alert" className="error">
           {binaryIssue}
         </p>
+      )}
+      {savedFile && (
+        <div className="sc-state sc-mesh-tools">
+          <p role="status">Saved {savedFile}</p>
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={async () => {
+              const opened = await revealLastSavedFile().catch(() => false);
+              if (!opened && alive.current)
+                setBinaryIssue('Couldn’t show the saved file. Open your chosen folder to find it.');
+            }}
+          >
+            Show saved file
+          </button>
+        </div>
       )}
       {view === 'cad' ? (
         <div className="sc-cad-grid">
@@ -508,9 +529,9 @@ function RevisionWorkspace({
                     materials={materials}
                     verifiedGeometryEdits={session.metadata.contractVersion === 1}
                     onSelectPartFace={selectFace}
-                    onDownloadBinary={(path, filename) =>
-                      download(path, filename).catch((e: Error) => setBinaryIssue(e.message))
-                    }
+                    onDownloadBinary={async (path, filename) => {
+                      await download(path, filename).catch((e: Error) => setBinaryIssue(e.message));
+                    }}
                   />
                 ) : (
                   <MaterialsPanel {...tools} materials={materials} />
@@ -566,6 +587,11 @@ function ModelPreview({
   const authed = useAuth((s) => s.authed);
   const [preview, setPreview] = useState<Load<ArrayBuffer>>(LOADING);
   const [retry, setRetry] = useState(0);
+  const [viewportReady, setViewportReady] = useState(false);
+  const [measuring, setMeasuring] = useState(false);
+  const [measurement, setMeasurement] = useState<number | 'first' | 'miss' | null>(null);
+  const [cursor, setCursor] = useState({ x: 0.5, y: 0.5 });
+  const [measureTarget, placeTarget] = useState<{ x: number; y: number }>();
   useEffect(() => {
     let mounted = true;
     authed((token) => cadApi.fetchBinary(session.glbUrl, token)).then(
@@ -582,56 +608,120 @@ function ModelPreview({
     };
   }, [authed, session.glbUrl, retry]);
   return (
-    <div className="sc-model-stage">
-      {preview.loading && (
-        <p role="status" className="sc-state">
-          Loading model preview…
-        </p>
-      )}
-      {preview.issue && (
-        <div className="sc-state">
-          <p role="alert">{preview.issue}</p>
+    <>
+      {viewportReady && (
+        <div className="sc-mesh-tools">
           <button
-            className="btn"
             type="button"
+            className="btn ghost"
+            aria-pressed={measuring}
             onClick={() => {
-              setPreview(LOADING);
-              setRetry((n) => n + 1);
+              setMeasuring(!measuring);
+              setMeasurement(null);
+              setCursor({ x: 0.5, y: 0.5 });
+              placeTarget(undefined);
             }}
           >
-            Retry preview
+            Measure mesh
           </button>
+          <p role="status">
+            {!measuring
+              ? 'Point-to-point preview · use solid dimensions for shop work.'
+              : measurement === null
+                ? 'Select two points on the model. For keyboard placement, Tab to the crosshair.'
+                : measurement === 'first'
+                  ? 'First point set. Select the second point.'
+                  : measurement === 'miss'
+                    ? 'Crosshair missed the model. Move it onto a surface and try again.'
+                    : `Mesh preview: ${new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(measurement)} mm. Select a point to start again.`}
+          </p>
         </div>
       )}
-      {preview.value && (
-        <ViewportBoundary
-          fallback={
-            <p role="alert" className="sc-state">
-              This device could not display the 3D preview. Use the inspector to review dimensions
-              and select faces.
-            </p>
-          }
-        >
-          <Suspense
+      <div className="sc-model-stage">
+        {preview.loading && (
+          <p role="status" className="sc-state">
+            Loading model preview…
+          </p>
+        )}
+        {preview.issue && (
+          <div className="sc-state">
+            <p role="alert">{preview.issue}</p>
+            <button
+              className="btn"
+              type="button"
+              onClick={() => {
+                setPreview(LOADING);
+                setRetry((n) => n + 1);
+              }}
+            >
+              Retry preview
+            </button>
+          </div>
+        )}
+        {preview.value && (
+          <ViewportBoundary
             fallback={
-              <p role="status" className="sc-state">
-                Preparing 3D viewport…
+              <p role="alert" className="sc-state">
+                This device could not display the 3D preview. Use the inspector to review dimensions
+                and select faces.
               </p>
             }
           >
-            <Viewport
-              glbBytes={preview.value}
-              selectedPartId={part}
-              selectedFaceId={face}
-              cameraPreset={camera}
-              presetTrigger={cameraTick}
-              onSelectPartFace={onSelect}
-            />
-          </Suspense>
-        </ViewportBoundary>
-      )}
-      {preview.value && <span className="sc-stage-label">Interactive model · visual preview</span>}
-    </div>
+            <Suspense
+              fallback={
+                <p role="status" className="sc-state">
+                  Preparing 3D viewport…
+                </p>
+              }
+            >
+              <Viewport
+                glbBytes={preview.value}
+                selectedPartId={part}
+                selectedFaceId={face}
+                cameraPreset={camera}
+                presetTrigger={cameraTick}
+                onSelectPartFace={onSelect}
+                measuring={measuring}
+                measureTarget={measureTarget}
+                onMeasure={setMeasurement}
+                onReady={setViewportReady}
+              />
+            </Suspense>
+          </ViewportBoundary>
+        )}
+        {viewportReady && measuring && (
+          <button
+            type="button"
+            className="sc-mesh-crosshair"
+            aria-label="Place mesh point. Use arrow keys to move the crosshair."
+            style={{ left: `${cursor.x * 100}%`, top: `${cursor.y * 100}%` }}
+            onKeyDown={(e) => {
+              const moves = {
+                ArrowLeft: [-1, 0],
+                ArrowRight: [1, 0],
+                ArrowUp: [0, -1],
+                ArrowDown: [0, 1],
+              };
+              const delta = moves[e.key as keyof typeof moves];
+              if (!delta) return;
+              e.preventDefault();
+              const step = e.shiftKey ? 0.08 : 0.02;
+              const clamp = (value: number) => Math.min(0.98, Math.max(0.02, value));
+              setCursor(({ x, y }) => ({
+                x: clamp(x + delta[0]! * step),
+                y: clamp(y + delta[1]! * step),
+              }));
+            }}
+            onClick={() => placeTarget({ ...cursor })}
+          >
+            <span aria-hidden="true">+</span>
+          </button>
+        )}
+        {viewportReady && (
+          <span className="sc-stage-label">Interactive model · visual preview</span>
+        )}
+      </div>
+    </>
   );
 }
 
@@ -687,11 +777,15 @@ function MaterialInventory({
 type OutputProps = {
   session: CadSessionDto;
   canWrite: boolean;
-  download: (path: string, filename: string) => Promise<void>;
+  download: (path: string, filename: string) => Promise<boolean>;
 };
 
 function Drawings({ session, canWrite, download }: OutputProps) {
   const authed = useAuth((s) => s.authed);
+  const loadDxf = useCallback(
+    (exp: CadExportDto) => authed((token) => cadApi.fetchBinary(exp.downloadUrl, token)),
+    [authed],
+  );
   const [list, setList] = useState<Load<CadExportDto[]>>(LOADING);
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -778,6 +872,7 @@ function Drawings({ session, canWrite, download }: OutputProps) {
         svgPreview={preview}
         onGenerateSheet={create}
         onPreviewSvg={show}
+        onLoadDxf={loadDxf}
         onDownloadBinary={download}
       />
     </>

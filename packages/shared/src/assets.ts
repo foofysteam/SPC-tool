@@ -21,6 +21,25 @@ export const ASSET_KINDS = [
 ] as const;
 export type AssetKind = (typeof ASSET_KINDS)[number];
 
+// Keep these output bounds in sync with services/compute/spc_compute/pdf_ingest.py.
+const pdfTableCellSchema = z
+  .string()
+  .min(1)
+  .max(240)
+  .refine((value) => [...value].length <= 120 && !value.includes('\0'))
+  .nullable();
+export const pdfTableExtractionSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('complete'),
+    tables: z
+      .array(z.object({ rows: z.array(z.array(pdfTableCellSchema).min(1).max(8)).min(1).max(12) }))
+      .max(3),
+    truncated: z.boolean(),
+  }),
+  z.object({ status: z.literal('unavailable') }),
+]);
+export type PdfTableExtraction = z.infer<typeof pdfTableExtractionSchema>;
+
 export interface PdfPageSummary {
   pageNumber: number;
   widthPt: number;
@@ -31,6 +50,8 @@ export interface PdfPageSummary {
   imageCount: number;
   thumbnailAssetId?: string;
   thumbnailUrl?: string;
+  /** Omitted for preview-only requests and briefs saved before table extraction. */
+  tableExtraction?: PdfTableExtraction;
 }
 
 export interface PdfExtractedBrief {

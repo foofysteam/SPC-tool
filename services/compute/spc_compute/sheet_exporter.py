@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 import datetime
-import io
 import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from xml.sax.saxutils import escape
+from xml.etree import ElementTree as ET
 
 import ezdxf
 from ezdxf import units as dxf_units
+from ezdxf.addons.drawing import Frontend, RenderContext, layout, svg
+from ezdxf.addons.drawing.backend import Backend, BkPath2d, BkPoints2d, ImageData
+from ezdxf.addons.drawing.config import BackgroundPolicy, Configuration
+from ezdxf.addons.drawing.properties import BackendProperties
+from ezdxf.colors import RGB
+from ezdxf.document import Drawing
+from ezdxf.entities import Text
+from ezdxf.enums import TextEntityAlignment
+from ezdxf.layouts import Modelspace
+from ezdxf.math import BoundingBox2d, Vec2
+from ezdxf.path import Command
 from OCP.Bnd import Bnd_Box
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepBndLib import BRepBndLib
@@ -23,12 +33,11 @@ from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
 from OCP.TopAbs import TopAbs_EDGE
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Shape
-from reportlab.graphics import renderPDF
 from reportlab.lib.colors import HexColor
 from reportlab.lib.units import mm as RL_MM
 from reportlab.pdfgen import canvas as rl_canvas
 
-from .cad_engine import PartRecord, _compound_from_parts, _extract_planar_faces_for_part, load_step_parts
+from .cad_engine import PartRecord, _compound_from_parts, load_step_parts
 from .materials import get_material
 
 
@@ -266,6 +275,24 @@ def _drawing_notes(mode: str, area_m2: float, options: dict[str, Any]) -> str:
     return "Drawing for shop review. Verify material, tolerances and fabrication details before production."
 
 
+def _add_view_polylines(
+    msp: Modelspace,
+    view: ProjectedView,
+    origin: tuple[float, float],
+    *,
+    scale: float = 1.0,
+    include_hidden: bool,
+    hidden_first: bool = False,
+) -> None:
+    ox, oy = origin
+    outlines = ("OUTLINE", view.visible_polylines)
+    hidden = ("HIDDEN", view.hidden_polylines if include_hidden else [])
+    for layer, polylines in (hidden, outlines) if hidden_first else (outlines, hidden):
+        for poly in polylines:
+            if len(poly) >= 2:
+                msp.add_lwpolyline([(ox + x * scale, oy + y * scale) for x, y in poly], dxfattribs={"layer": layer})
+
+
 def export_sheet_dxf(
     shape: TopoDS_Shape,
     parts: list[PartRecord],
@@ -321,13 +348,7 @@ def export_sheet_dxf(
 
     def draw_view(label: str, view: ProjectedView, origin: tuple[float, float]) -> None:
         ox, oy = origin
-        for poly in view.visible_polylines:
-            if len(poly) >= 2:
-                msp.add_lwpolyline([(ox + x, oy + y) for x, y in poly], dxfattribs={"layer": "OUTLINE"})
-        if include_hidden:
-            for poly in view.hidden_polylines:
-                if len(poly) >= 2:
-                    msp.add_lwpolyline([(ox + x, oy + y) for x, y in poly], dxfattribs={"layer": "HIDDEN"})
+        _add_view_polylines(msp, view, origin, include_hidden=include_hidden)
         # Centerlines across view center
         cx = ox + view.width / 2.0
         cy = oy + view.height / 2.0
@@ -449,25 +470,26 @@ def export_sheet_dxf(
     }
 
 
-def _build_sheet_svg_and_meta(
+def _build_plot_document(
     shape: TopoDS_Shape,
     parts: list[PartRecord],
     options: dict[str, Any],
+    fmt: str,
     applied_materials: dict[str, dict[str, Any]] | None = None,
-) -> tuple[str, dict[str, Any]]:
-    paper_key, sheet_mode, projection, title, rev = _sheet_contract("svg", options)
+) -> tuple[Drawing, layout.Page, dict[str, Any]]:
+    """Create the shared, annotated DXF plot in paper mm, separate from the 1:1 shop layout."""
+    paper_key, sheet_mode, projection, title, rev = _sheet_contract(fmt, options)
+    assert paper_key is not None
     page_w, page_h = PAPER_SIZES_MM[paper_key]
-    include_hidden = bool(options.get("includeHiddenLines", True))
-    include_iso = bool(options.get("includeIsometric", True))
 
-    views = _compute_views(shape, include_iso=include_iso)
+    views = _compute_views(shape, include_iso=bool(options.get("includeIsometric", True)))
     front, top, side = views["front"], views["top"], views["side"]
     dx, dy, dz = _compute_3d_bbox(shape)
 
     margin = 10.0
     title_block_h = 46.0
     draw_x0 = margin + 4.0
-    draw_y0 = margin + 4.0
+    draw_y0 = margin + 4.0 + title_block_h + 6.0
     draw_w = page_w - 2 * margin - 8.0
     draw_h = page_h - 2 * margin - title_block_h - 10.0
 
@@ -475,8 +497,8 @@ def _build_sheet_svg_and_meta(
     inv_s = 1.0 / scale
 
     fw, fh = front.width * inv_s, front.height * inv_s
-    tw, th = top.width * inv_s, top.height * inv_s
-    sw, sh = side.width * inv_s, side.height * inv_s
+    th = top.height * inv_s
+    sw = side.width * inv_s
     view_gap = PAGE_VIEW_GAP_MM
 
     if projection == "first_angle":
@@ -500,200 +522,123 @@ def _build_sheet_svg_and_meta(
         iso_ox = side_ox
         iso_oy = top_oy
 
-    # Note: SVG Y goes down; our internal sheet coordinates use Y-up from bottom of page,
-    # converted via sy(y) = page_h - y!
-    def sy(y: float) -> float:
-        return page_h - y
+    doc = ezdxf.new("R2010", units=dxf_units.MM)
+    msp = doc.modelspace()
+    doc.linetypes.new("PLOT_DASH", dxfattribs={"pattern": [2.7, 1.6, -1.1]})
+    doc.linetypes.new("PLOT_CENTER", dxfattribs={"pattern": [6.0, 3.0, -1.2, 0.6, -1.2]})
+    for name, color, weight, linetype in (
+        ("OUTLINE", "#0f172a", 35, "CONTINUOUS"),
+        ("HIDDEN", "#9ca3af", 20, "PLOT_DASH"),
+        ("CENTERLINE", "#ef4444", 15, "PLOT_CENTER"),
+        ("DIMENSIONS", "#2563eb", 18, "CONTINUOUS"),
+        ("TITLE_BLOCK", "#111827", 40, "CONTINUOUS"),
+    ):
+        doc.layers.add(name, lineweight=weight, linetype=linetype).rgb = RGB.from_hex(color)
+    doc.styles.new("PlotBold", dxfattribs={"font": "Helvetica-Bold"})
 
-    svg_parts: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{page_w}mm" height="{page_h}mm" viewBox="0 0 {page_w} {page_h}">',
-        '<rect x="0" y="0" width="100%" height="100%" fill="#ffffff" />',
-        # Outer & inner border
-        f'<rect x="{margin}" y="{margin}" width="{page_w - 2*margin}" height="{page_h - 2*margin}" fill="none" stroke="#111827" stroke-width="0.6" />',
-        f'<rect x="{margin+2}" y="{margin+2}" width="{page_w - 2*margin - 4}" height="{page_h - 2*margin - 4}" fill="none" stroke="#374151" stroke-width="0.25" />',
+    def line(start, end, layer: str) -> None:
+        msp.add_line(start, end, dxfattribs={"layer": layer})
+
+    def label(
+        text: str, x: float, y: float, height: float, color: str = "#334155",
+        *, bold: bool = False, centered: bool = False, rotation: float = 0.0,
+    ) -> None:
+        entity = msp.add_text(text, height=height, dxfattribs={
+            "style": "PlotBold" if bold else "Standard", "rotation": rotation,
+        })
+        entity.rgb = RGB.from_hex(color)
+        entity.set_placement((x, y), align=TextEntityAlignment.CENTER if centered else TextEntityAlignment.LEFT)
+
+    def rectangle(x: float, y: float, w: float, h: float, color: str, weight: int) -> None:
+        msp.add_lwpolyline(
+            [(x, y), (x + w, y), (x + w, y + h), (x, y + h)],
+            close=True, dxfattribs={"layer": "TITLE_BLOCK", "lineweight": weight},
+        ).rgb = RGB.from_hex(color)
+
+    rectangle(margin, margin, page_w - 2 * margin, page_h - 2 * margin, "#111827", 60)
+    inset = margin + 2
+    rectangle(inset, inset, page_w - 2 * inset, page_h - 2 * inset, "#374151", 25)
+
+    placements = [
+        ("FRONT ELEVATION", front, front_ox, front_oy),
+        ("TOP PLAN", top, top_ox, top_oy),
+        ("RIGHT SIDE", side, side_ox, side_oy),
     ]
-
-    def emit_view(label: str, view: ProjectedView, ox: float, oy: float) -> None:
-        if include_hidden:
-            for poly in view.hidden_polylines:
-                if len(poly) < 2:
-                    continue
-                pts_str = " ".join(f"{ox + x*inv_s:.2f},{sy(oy + y*inv_s):.2f}" for x, y in poly)
-                svg_parts.append(
-                    f'<polyline points="{pts_str}" fill="none" stroke="#9ca3af" stroke-width="0.2" stroke-dasharray="1.6,1.1" />'
-                )
-        for poly in view.visible_polylines:
-            if len(poly) < 2:
-                continue
-            pts_str = " ".join(f"{ox + x*inv_s:.2f},{sy(oy + y*inv_s):.2f}" for x, y in poly)
-            svg_parts.append(
-                f'<polyline points="{pts_str}" fill="none" stroke="#0f172a" stroke-width="0.38" stroke-linejoin="round" />'
-            )
-        vw, vh = view.width * inv_s, view.height * inv_s
-        # Centerlines
-        svg_parts.append(
-            f'<line x1="{ox - 3:.2f}" y1="{sy(oy + vh/2):.2f}" x2="{ox + vw + 3:.2f}" y2="{sy(oy + vh/2):.2f}" stroke="#ef4444" stroke-width="0.15" stroke-dasharray="3,1.2,0.6,1.2" />'
-        )
-        svg_parts.append(
-            f'<line x1="{ox + vw/2:.2f}" y1="{sy(oy - 3):.2f}" x2="{ox + vw/2:.2f}" y2="{sy(oy + vh + 3):.2f}" stroke="#ef4444" stroke-width="0.15" stroke-dasharray="3,1.2,0.6,1.2" />'
-        )
-        # View title
-        svg_parts.append(
-            f'<text x="{ox:.2f}" y="{sy(oy - 5.0):.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="3.2" font-weight="700" fill="#1e293b">{escape(label)}</text>'
-        )
-
-    def emit_h_dim(x1: float, x2: float, y_ref: float, offset_down: float, label_text: str) -> None:
-        yd = y_ref - offset_down
-        svg_parts.append(
-            f'<line x1="{x1:.2f}" y1="{sy(y_ref - 1):.2f}" x2="{x1:.2f}" y2="{sy(yd - 2):.2f}" stroke="#2563eb" stroke-width="0.18" />'
-        )
-        svg_parts.append(
-            f'<line x1="{x2:.2f}" y1="{sy(y_ref - 1):.2f}" x2="{x2:.2f}" y2="{sy(yd - 2):.2f}" stroke="#2563eb" stroke-width="0.18" />'
-        )
-        svg_parts.append(
-            f'<line x1="{x1:.2f}" y1="{sy(yd):.2f}" x2="{x2:.2f}" y2="{sy(yd):.2f}" stroke="#2563eb" stroke-width="0.22" />'
-        )
-        mx = (x1 + x2) / 2.0
-        svg_parts.append(
-            f'<text x="{mx:.2f}" y="{sy(yd + 1.2):.2f}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="3.0" font-weight="600" fill="#1d4ed8">{escape(label_text)}</text>'
-        )
-
-    def emit_v_dim(y1: float, y2: float, x_ref: float, offset_left: float, label_text: str) -> None:
-        xd = x_ref - offset_left
-        svg_parts.append(
-            f'<line x1="{x_ref - 1:.2f}" y1="{sy(y1):.2f}" x2="{xd - 2:.2f}" y2="{sy(y1):.2f}" stroke="#2563eb" stroke-width="0.18" />'
-        )
-        svg_parts.append(
-            f'<line x1="{x_ref - 1:.2f}" y1="{sy(y2):.2f}" x2="{xd - 2:.2f}" y2="{sy(y2):.2f}" stroke="#2563eb" stroke-width="0.18" />'
-        )
-        svg_parts.append(
-            f'<line x1="{xd:.2f}" y1="{sy(y1):.2f}" x2="{xd:.2f}" y2="{sy(y2):.2f}" stroke="#2563eb" stroke-width="0.22" />'
-        )
-        my = (y1 + y2) / 2.0
-        svg_parts.append(
-            f'<text x="{xd - 1.5:.2f}" y="{sy(my):.2f}" text-anchor="middle" transform="rotate(-90 {xd - 1.5:.2f} {sy(my):.2f})" font-family="DejaVu Sans, Arial, sans-serif" font-size="3.0" font-weight="600" fill="#1d4ed8">{escape(label_text)}</text>'
-        )
-
-    # Note: SVG layout uses Y-up coordinates converted via sy(y), with title block at bottom!
-    # Shift view origins upward above title block
-    y_shift = title_block_h + 6.0
-    front_oy += y_shift
-    top_oy += y_shift
-    side_oy += y_shift
-    iso_oy += y_shift
-
-    emit_view("FRONT ELEVATION", front, front_ox, front_oy)
-    emit_view("TOP PLAN", top, top_ox, top_oy)
-    emit_view("RIGHT SIDE", side, side_ox, side_oy)
     if "iso" in views:
-        iso = views["iso"]
-        # Fit isometric neatly if needed
-        emit_view("ISOMETRIC", iso, iso_ox, iso_oy)
-
-    emit_h_dim(front_ox, front_ox + fw, front_oy, 9.5, f"{dx:.1f} mm")
-    emit_v_dim(front_oy, front_oy + fh, front_ox, 8.5, f"{dz:.1f} mm")
-    emit_h_dim(side_ox, side_ox + sw, side_oy, 9.5, f"{dy:.1f} mm")
-
-    # Title block + Material/Finish Schedule at bottom
-    tb_y_top = sy(margin + 2 + title_block_h)
-    tb_x0 = margin + 2
-    tb_w = page_w - 2 * margin - 4
-    svg_parts.append(
-        f'<rect x="{tb_x0:.2f}" y="{tb_y_top:.2f}" width="{tb_w:.2f}" height="{title_block_h:.2f}" fill="#f8fafc" stroke="#111827" stroke-width="0.45" />'
-    )
-
-    col1_w = tb_w * 0.42
-    col2_w = tb_w * 0.30
-    col3_x = tb_x0 + col1_w + col2_w
-    svg_parts.append(
-        f'<line x1="{tb_x0 + col1_w:.2f}" y1="{tb_y_top:.2f}" x2="{tb_x0 + col1_w:.2f}" y2="{tb_y_top + title_block_h:.2f}" stroke="#334155" stroke-width="0.3" />'
-    )
-    svg_parts.append(
-        f'<line x1="{col3_x:.2f}" y1="{tb_y_top:.2f}" x2="{col3_x:.2f}" y2="{tb_y_top + title_block_h:.2f}" stroke="#334155" stroke-width="0.3" />'
-    )
-
-    # Column 1: Material Schedule & Permit/Fabrication Notes
-    sched_rows = _material_schedule_lines(parts, applied_materials)[:4]
-    svg_parts.append(
-        f'<text x="{tb_x0 + 3:.2f}" y="{tb_y_top + 5:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.9" font-weight="700" fill="#0f172a">MATERIAL &amp; FINISH SCHEDULE</text>'
-    )
-    for idx, row in enumerate(sched_rows):
-        ry = tb_y_top + 9.5 + idx * 4.6
-        svg_parts.append(
-            f'<text x="{tb_x0 + 3:.2f}" y="{ry:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.5" fill="#334155">#{row["item"]} {escape(row["part"])}: {escape(row["material"])} ({escape(row["dims"])})</text>'
+        placements.append(("ISOMETRIC", views["iso"], iso_ox, iso_oy))
+    for name, view, ox, oy in placements:
+        _add_view_polylines(
+            msp, view, (ox, oy), scale=inv_s,
+            include_hidden=bool(options.get("includeHiddenLines", True)), hidden_first=True,
         )
+        vw, vh = view.width * inv_s, view.height * inv_s
+        line((ox - 3, oy + vh / 2), (ox + vw + 3, oy + vh / 2), "CENTERLINE")
+        line((ox + vw / 2, oy - 3), (ox + vw / 2, oy + vh + 3), "CENTERLINE")
+        label(name, ox, oy - 5.0, 3.2, "#1e293b", bold=True)
+
+    # Plot dimension linework is in paper mm; labels report the unscaled model measurements.
+    for ox, oy, plotted_width, model_width in ((front_ox, front_oy, fw, dx), (side_ox, side_oy, sw, dy)):
+        yd = oy - 9.5
+        for x in (ox, ox + plotted_width):
+            line((x, oy - 1), (x, yd - 2), "DIMENSIONS")
+        line((ox, yd), (ox + plotted_width, yd), "DIMENSIONS")
+        label(f"{model_width:.1f} mm", ox + plotted_width / 2, yd + 1.2, 3.0, "#1d4ed8", bold=True, centered=True)
+    xd = front_ox - 8.5
+    for y in (front_oy, front_oy + fh):
+        line((front_ox - 1, y), (xd - 2, y), "DIMENSIONS")
+    line((xd, front_oy), (xd, front_oy + fh), "DIMENSIONS")
+    label(f"{dz:.1f} mm", xd - 1.5, front_oy + fh / 2, 3.0, "#1d4ed8", bold=True, centered=True, rotation=90)
+
+    tb_w = page_w - 2 * inset
+    tb_top = inset + title_block_h
+    right = page_w - inset
+    msp.add_solid([(inset, inset), (right, inset), (inset, tb_top), (right, tb_top)]).rgb = RGB.from_hex("#f8fafc")
+    rectangle(inset, inset, tb_w, title_block_h, "#111827", 40)
+    col2_x = inset + tb_w * 0.42
+    col3_x = col2_x + tb_w * 0.30
+    for x in (col2_x, col3_x):
+        msp.add_line((x, inset), (x, tb_top), dxfattribs={"lineweight": 35}).rgb = RGB.from_hex("#334155")
 
     area_m2 = (dx * dz) / 1_000_000.0
-    area_sqft = area_m2 * 10.7639
-    note_line = _drawing_notes(sheet_mode, area_m2, options)
+    note = _drawing_notes(sheet_mode, area_m2, options)
     if options.get("notes"):
-        note_line = f"{note_line} {options['notes']}"
-    svg_parts.append(
-        f'<text x="{tb_x0 + 3:.2f}" y="{tb_y_top + title_block_h - 4.5:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.4" fill="#475569">{escape(note_line[:118])}</text>'
-    )
+        note = f"{note} {options['notes']}"
+    label("MATERIAL & FINISH SCHEDULE", inset + 3, tb_top - 5, 2.9, "#0f172a", bold=True)
+    for idx, row in enumerate(_material_schedule_lines(parts, applied_materials)[:4]):
+        label(f"#{row['item']} {row['part']}: {row['material']} ({row['dims']})",
+              inset + 3, tb_top - 9.5 - idx * 4.6, 2.5)
+    label(note[:118], inset + 3, inset + 4.5, 2.4, "#475569")
 
-    # Column 2: Projection Symbol & Dimensions Summary
-    c2x = tb_x0 + col1_w + 4.0
-    proj_lbl = "3RD ANGLE PROJECTION" if projection == "third_angle" else "1ST ANGLE PROJECTION"
-    svg_parts.append(
-        f'<text x="{c2x:.2f}" y="{tb_y_top + 5:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.8" font-weight="700" fill="#0f172a">{proj_lbl}</text>'
-    )
-    # Draw ISO projection symbol (cone frustum + concentric circles)
-    sym_y = tb_y_top + 14.0
-    if projection == "third_angle":
-        cx_c, tx_c = c2x + 8.0, c2x + 20.0
-    else:
-        tx_c, cx_c = c2x + 8.0, c2x + 22.0
-    svg_parts.append(f'<circle cx="{cx_c:.2f}" cy="{sym_y:.2f}" r="4.2" fill="none" stroke="#0f172a" stroke-width="0.3" />')
-    svg_parts.append(f'<circle cx="{cx_c:.2f}" cy="{sym_y:.2f}" r="2.1" fill="none" stroke="#0f172a" stroke-width="0.3" />')
-    svg_parts.append(
-        f'<polygon points="{tx_c - 4:.2f},{sym_y - 2.1:.2f} {tx_c + 4:.2f},{sym_y - 4.2:.2f} {tx_c + 4:.2f},{sym_y + 4.2:.2f} {tx_c - 4:.2f},{sym_y + 2.1:.2f}" fill="none" stroke="#0f172a" stroke-width="0.3" />'
-    )
-    svg_parts.append(
-        f'<text x="{c2x:.2f}" y="{tb_y_top + 25.0:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.6" fill="#334155">OVERALL: {dx:.1f} × {dy:.1f} × {dz:.1f} mm</text>'
-    )
-    svg_parts.append(
-        f'<text x="{c2x:.2f}" y="{tb_y_top + 30.0:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.6" fill="#334155">FACE AREA: {area_m2:.3f} m² ({area_sqft:.2f} ft²)</text>'
-    )
-    svg_parts.append(
-        f'<text x="{c2x:.2f}" y="{tb_y_top + 35.0:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.6" fill="#334155">UNITS: MILLIMETERS  |  SHEET: {escape(paper_key)}</text>'
-    )
+    c2x = col2_x + 4
+    third_angle = projection == "third_angle"
+    label("3RD ANGLE PROJECTION" if third_angle else "1ST ANGLE PROJECTION", c2x, tb_top - 5, 2.8, "#0f172a", bold=True)
+    sym_y = tb_top - 14
+    cx, tx = (c2x + 8, c2x + 20) if third_angle else (c2x + 22, c2x + 8)
+    for radius in (4.2, 2.1):
+        msp.add_circle((cx, sym_y), radius, dxfattribs={"lineweight": 25}).rgb = RGB.from_hex("#0f172a")
+    msp.add_lwpolyline(
+        [(tx - 4, sym_y + 2.1), (tx + 4, sym_y + 4.2), (tx + 4, sym_y - 4.2), (tx - 4, sym_y - 2.1)],
+        close=True, dxfattribs={"lineweight": 25},
+    ).rgb = RGB.from_hex("#0f172a")
+    label(f"OVERALL: {dx:.1f} × {dy:.1f} × {dz:.1f} mm", c2x, tb_top - 25, 2.6)
+    label(f"FACE AREA: {area_m2:.3f} m² ({area_m2 * 10.7639:.2f} ft²)", c2x, tb_top - 30, 2.6)
+    label(f"UNITS: MILLIMETERS  |  SHEET: {paper_key}", c2x, tb_top - 35, 2.6)
 
-    # Column 3: SpaceCrafter Title Block
+    c3x = col3_x + 4
     project_name = str(options.get("projectName") or "SpaceCrafter Project")
     dwg_no = str(options.get("drawingNumber") or "SPC-001")
     author = str(options.get("author") or "SpaceCrafter Studio")
-    today_str = datetime.date.today().isoformat()
-    mode_badge = _mode_label(sheet_mode)
-
-    svg_parts.append(
-        f'<text x="{col3_x + 4:.2f}" y="{tb_y_top + 6:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="3.6" font-weight="700" fill="#0f172a">SPACECRAFTER STUDIO</text>'
-    )
-    svg_parts.append(
-        f'<text x="{col3_x + 4:.2f}" y="{tb_y_top + 11.5:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.8" font-weight="700" fill="#2563eb">{mode_badge}</text>'
-    )
-    svg_parts.append(
-        f'<text x="{col3_x + 4:.2f}" y="{tb_y_top + 18.0:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="3.1" font-weight="700" fill="#111827">{escape(title[:34])}</text>'
-    )
-    svg_parts.append(
-        f'<text x="{col3_x + 4:.2f}" y="{tb_y_top + 23.5:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.6" fill="#334155">PROJECT: {escape(project_name[:32])}</text>'
-    )
-    svg_parts.append(
-        f'<text x="{col3_x + 4:.2f}" y="{tb_y_top + 29.5:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.6" fill="#334155">DWG NO: {escape(dwg_no)}   REV: {escape(rev)}</text>'
-    )
-    svg_parts.append(
-        f'<text x="{col3_x + 4:.2f}" y="{tb_y_top + 35.0:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.6" fill="#334155">SCALE: 1:{scale:g}   DATE: {today_str}</text>'
-    )
-    svg_parts.append(
-        f'<text x="{col3_x + 4:.2f}" y="{tb_y_top + 40.5:.2f}" font-family="DejaVu Sans, Arial, sans-serif" font-size="2.5" fill="#475569">DRAWN BY: {escape(author[:26])}</text>'
-    )
-
-    svg_parts.append("</svg>")
-    svg_str = "\n".join(svg_parts)
+    label("SPACECRAFTER STUDIO", c3x, tb_top - 6, 3.6, "#0f172a", bold=True)
+    label(_mode_label(sheet_mode), c3x, tb_top - 11.5, 2.8, "#2563eb", bold=True)
+    label(title[:34], c3x, tb_top - 18, 3.1, "#111827", bold=True)
+    label(f"PROJECT: {project_name[:32]}", c3x, tb_top - 23.5, 2.6)
+    label(f"DWG NO: {dwg_no}   REV: {rev}", c3x, tb_top - 29.5, 2.6)
+    label(f"SCALE: 1:{scale:g}   DATE: {datetime.date.today().isoformat()}", c3x, tb_top - 35, 2.6)
+    label(f"DRAWN BY: {author[:26]}", c3x, tb_top - 40.5, 2.5, "#475569")
 
     meta = {
         "contractVersion": 1,
-        "format": "svg",
+        "format": fmt,
         "scaleRatio": f"1:{scale:g}",
         "units": "mm",
         "paperSize": paper_key,
@@ -707,9 +652,157 @@ def _build_sheet_svg_and_meta(
             k: {"widthMm": round(v.width, 3), "heightMm": round(v.height, 3)}
             for k, v in views.items()
         },
-        "svgPreview": svg_str,
     }
-    return svg_str, meta
+    return doc, layout.Page(page_w, page_h, layout.Units.mm), meta
+
+
+class _SheetSVGRenderer(svg.SVGRenderBackend):
+    """Keep projected outlines as measurable, top-level polylines in paper mm."""
+
+    def __init__(self, page: layout.Page, settings: layout.Settings) -> None:
+        super().__init__(page, settings)
+        self.outlines: dict[str, ET.Element] = {}
+        self.svg_units_per_mm = settings.page_output_scale_factor(page)
+        self.root.set("viewBox", f"0 0 {page.width_in_mm:g} {page.height_in_mm:g}")
+        self.background.set("width", "100%")
+        self.background.set("height", "100%")
+        self.entities.set("transform", f"scale({1 / self.svg_units_per_mm:.12g})")
+
+    def draw_path(self, path: BkPath2d, properties: BackendProperties) -> None:
+        if properties.layer != "OUTLINE" or path.has_curves or path.has_sub_paths:
+            super().draw_path(path, properties)
+            return
+        scale = self.svg_units_per_mm
+        points = " ".join(f"{p.x / scale:.3f},{p.y / scale:.3f}" for p in path.control_vertices())
+        self.outlines[properties.handle] = ET.Element("polyline", {
+            "points": points, "fill": "none", "stroke": properties.color[:7],
+            "stroke-width": f"{self.resolve_stroke_width(properties.lineweight) / scale:g}",
+            "stroke-linecap": "round", "stroke-linejoin": "round",
+        })
+
+
+class _SheetSVGBackend(svg.SVGBackend):
+    def make_backend(self, page: layout.Page, settings: layout.Settings) -> _SheetSVGRenderer:
+        renderer = _SheetSVGRenderer(page, settings)
+        self.outlines = renderer.outlines
+        return renderer
+
+
+def _record_plot(doc: Drawing) -> _SheetSVGBackend:
+    backend = _SheetSVGBackend()
+    # Render annotations as native, searchable text from the same DXF TEXT
+    # entities; ezdxf's default frontend would turn each glyph into outlines.
+    Frontend(RenderContext(doc), backend, Configuration(background_policy=BackgroundPolicy.WHITE)).draw_layout(
+        doc.modelspace(), filter_func=lambda entity: entity.dxftype() != "TEXT",
+    )
+    return backend
+
+
+def _render_plot_svg(doc: Drawing, page: layout.Page, backend: _SheetSVGBackend) -> str:
+    root = backend.get_xml_root_element(
+        page,
+        settings=layout.Settings(fit_page=False),
+        render_box=BoundingBox2d([(0, 0), (page.width_in_mm, page.height_in_mm)]),
+    )
+    # Merge native text and the measurable outlines in modelspace entity order.
+    for entity in doc.modelspace():
+        if isinstance(entity, Text):
+            align, point, _ = entity.get_placement()
+            x, y = point.x, page.height_in_mm - point.y
+            text = ET.SubElement(root, "text", {
+                "x": f"{x:g}", "y": f"{y:g}", "fill": RGB(*entity.rgb).to_hex(),
+                "font-family": "Helvetica, Arial, sans-serif", "font-size": f"{entity.dxf.height:g}",
+            })
+            if align == TextEntityAlignment.CENTER:
+                text.set("text-anchor", "middle")
+            if entity.dxf.rotation:
+                text.set("transform", f"rotate({-entity.dxf.rotation:g} {x:g} {y:g})")
+            if entity.dxf.style == "PlotBold":
+                text.set("font-weight", "bold")
+            text.text = entity.dxf.text
+        elif entity.dxf.handle in backend.outlines:
+            root.append(backend.outlines[entity.dxf.handle])
+    return ET.tostring(root, encoding="unicode")
+
+
+class _ReportLabBackend(Backend):
+    """Replay the ezdxf vector recording on a ReportLab canvas in paper mm."""
+
+    def __init__(self, canvas: rl_canvas.Canvas) -> None:
+        super().__init__()
+        self.canvas = canvas
+        canvas.setLineCap(1)
+        canvas.setLineJoin(1)
+
+    def set_background(self, color: str) -> None:
+        pass  # The paper is already white.
+
+    def clear(self) -> None:
+        raise NotImplementedError
+
+    def finalize(self) -> None:
+        pass  # Page finalization belongs to the exporter.
+
+    def draw_image(self, image_data: ImageData, properties: BackendProperties) -> None:
+        raise NotImplementedError("Sheet geometry must be vector")
+
+    def _stroke(self, properties: BackendProperties) -> None:
+        self.canvas.setStrokeColor(HexColor(properties.color[:7]))
+        self.canvas.setLineWidth(max(0.05, properties.lineweight))
+
+    def draw_point(self, pos: Vec2, properties: BackendProperties) -> None:
+        self.canvas.setFillColor(HexColor(properties.color[:7]))
+        self.canvas.circle(pos.x, pos.y, max(0.05, properties.lineweight) / 2, stroke=0, fill=1)
+
+    def draw_line(self, start: Vec2, end: Vec2, properties: BackendProperties) -> None:
+        self._stroke(properties)
+        self.canvas.line(*start, *end)
+
+    def draw_solid_lines(self, lines, properties: BackendProperties) -> None:
+        self._stroke(properties)
+        self.canvas.lines([(*start, *end) for start, end in lines])
+
+    @staticmethod
+    def _append_path(pdf_path, path: BkPath2d) -> None:
+        current = path.start
+        pdf_path.moveTo(*current)
+        for cmd in path.commands():
+            end = cmd.end
+            if cmd.type == Command.MOVE_TO:
+                pdf_path.moveTo(*end)
+            elif cmd.type == Command.LINE_TO:
+                pdf_path.lineTo(*end)
+            elif cmd.type == Command.CURVE3_TO:
+                # Convert a quadratic curve to its equivalent cubic.
+                c1 = current + (cmd.ctrl - current) * (2 / 3)
+                c2 = end + (cmd.ctrl - end) * (2 / 3)
+                pdf_path.curveTo(*c1, *c2, *end)
+            elif cmd.type == Command.CURVE4_TO:
+                pdf_path.curveTo(*cmd.ctrl1, *cmd.ctrl2, *end)
+            current = end
+
+    def draw_path(self, path: BkPath2d, properties: BackendProperties) -> None:
+        self._stroke(properties)
+        pdf_path = self.canvas.beginPath()
+        self._append_path(pdf_path, path)
+        self.canvas.drawPath(pdf_path)
+
+    def draw_filled_paths(self, paths, properties: BackendProperties) -> None:
+        pdf_path = self.canvas.beginPath()
+        for path in paths:
+            self._append_path(pdf_path, path)
+        self.canvas.setFillColor(HexColor(properties.color[:7]))
+        self.canvas.drawPath(pdf_path, stroke=0, fill=1)
+
+    def draw_filled_polygon(self, points: BkPoints2d, properties: BackendProperties) -> None:
+        start, *rest = points.vertices()
+        pdf_path = self.canvas.beginPath()
+        pdf_path.moveTo(*start)
+        for point in rest:
+            pdf_path.lineTo(*point)
+        pdf_path.close()
+        self.canvas.setFillColor(HexColor(properties.color[:7]))
+        self.canvas.drawPath(pdf_path, stroke=0, fill=1)
 
 
 def export_sheet_svg(
@@ -719,9 +812,11 @@ def export_sheet_svg(
     output_path: Path,
     applied_materials: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    svg_str, meta = _build_sheet_svg_and_meta(shape, parts, options, applied_materials)
+    doc, page, meta = _build_plot_document(shape, parts, options, "svg", applied_materials)
+    svg_preview = _render_plot_svg(doc, page, _record_plot(doc))
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(svg_str, encoding="utf-8")
+    output_path.write_text(svg_preview, encoding="utf-8")
+    meta["svgPreview"] = svg_preview
     return meta
 
 
@@ -732,206 +827,29 @@ def export_sheet_pdf(
     output_path: Path,
     applied_materials: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Export true vector PDF engineering sheet using ReportLab."""
-    paper_key, sheet_mode, projection, title, rev = _sheet_contract("pdf", options)
-    page_w, page_h = PAPER_SIZES_MM[paper_key]
-    include_hidden = bool(options.get("includeHiddenLines", True))
-    include_iso = bool(options.get("includeIsometric", True))
-
-    views = _compute_views(shape, include_iso=include_iso)
-    front, top, side = views["front"], views["top"], views["side"]
-    dx, dy, dz = _compute_3d_bbox(shape)
-
-    margin = 10.0
-    title_block_h = 46.0
-    draw_x0 = margin + 4.0
-    draw_y0 = margin + 4.0 + title_block_h + 6.0
-    draw_w = page_w - 2 * margin - 8.0
-    draw_h = page_h - 2 * margin - title_block_h - 10.0
-
-    scale = _pick_sheet_scale(front, top, side, draw_w, draw_h, views.get("iso"), projection)
-    inv_s = 1.0 / scale
-
-    fw, fh = front.width * inv_s, front.height * inv_s
-    tw, th = top.width * inv_s, top.height * inv_s
-    sw, _sh = side.width * inv_s, side.height * inv_s
-    view_gap = PAGE_VIEW_GAP_MM
-
-    if projection == "first_angle":
-        side_ox = draw_x0 + 18.0
-        front_ox = side_ox + sw + view_gap
-        top_ox = front_ox
-        top_oy = draw_y0 + 16.0
-        front_oy = top_oy + th + view_gap
-        side_oy = front_oy
-        iso_ox = front_ox + fw + view_gap
-        iso_oy = top_oy
-    else:
-        front_ox = draw_x0 + 18.0
-        front_oy = draw_y0 + 16.0
-        top_ox = front_ox
-        top_oy = front_oy + fh + view_gap
-        side_ox = front_ox + fw + view_gap
-        side_oy = front_oy
-        iso_ox = side_ox
-        iso_oy = top_oy
-
+    """Plot the same vector records in the PDF and its SVG preview."""
+    doc, page, meta = _build_plot_document(shape, parts, options, "pdf", applied_materials)
+    recording = _record_plot(doc)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    c = rl_canvas.Canvas(str(output_path), pagesize=(page_w * RL_MM, page_h * RL_MM))
-    c.setTitle(title)
+    c = rl_canvas.Canvas(str(output_path), pagesize=(page.width_in_mm * RL_MM, page.height_in_mm * RL_MM))
+    c.setTitle(meta["title"])
+    c.scale(RL_MM, RL_MM)
+    # Render before SVGBackend transforms the shared recording to SVG coordinates.
+    recording.player().replay(_ReportLabBackend(c))
+    for entity in doc.modelspace().query("TEXT"):
+        align, point, _ = entity.get_placement()
+        c.saveState()
+        c.translate(point.x, point.y)
+        c.rotate(entity.dxf.rotation)
+        c.setFillColor(HexColor(RGB(*entity.rgb).to_hex()))
+        c.setFont("Helvetica-Bold" if entity.dxf.style == "PlotBold" else "Helvetica", entity.dxf.height)
+        draw_text = c.drawCentredString if align == TextEntityAlignment.CENTER else c.drawString
+        draw_text(0, 0, entity.dxf.text)
+        c.restoreState()
 
-    # Borders
-    c.setStrokeColor(HexColor("#111827"))
-    c.setLineWidth(1.2)
-    c.rect(margin * RL_MM, margin * RL_MM, (page_w - 2 * margin) * RL_MM, (page_h - 2 * margin) * RL_MM)
-    c.setStrokeColor(HexColor("#374151"))
-    c.setLineWidth(0.5)
-    c.rect((margin + 2) * RL_MM, (margin + 2) * RL_MM, (page_w - 2 * margin - 4) * RL_MM, (page_h - 2 * margin - 4) * RL_MM)
-
-    def draw_pdf_view(label: str, view: ProjectedView, ox: float, oy: float) -> None:
-        if include_hidden:
-            c.setStrokeColor(HexColor("#9ca3af"))
-            c.setLineWidth(0.45)
-            c.setDash(3, 2)
-            for poly in view.hidden_polylines:
-                if len(poly) < 2:
-                    continue
-                p = c.beginPath()
-                p.moveTo((ox + poly[0][0] * inv_s) * RL_MM, (oy + poly[0][1] * inv_s) * RL_MM)
-                for px, py in poly[1:]:
-                    p.lineTo((ox + px * inv_s) * RL_MM, (oy + py * inv_s) * RL_MM)
-                c.drawPath(p)
-            c.setDash()
-
-        c.setStrokeColor(HexColor("#0f172a"))
-        c.setLineWidth(0.95)
-        for poly in view.visible_polylines:
-            if len(poly) < 2:
-                continue
-            p = c.beginPath()
-            p.moveTo((ox + poly[0][0] * inv_s) * RL_MM, (oy + poly[0][1] * inv_s) * RL_MM)
-            for px, py in poly[1:]:
-                p.lineTo((ox + px * inv_s) * RL_MM, (oy + py * inv_s) * RL_MM)
-            c.drawPath(p)
-
-        vw, vh = view.width * inv_s, view.height * inv_s
-        c.setStrokeColor(HexColor("#ef4444"))
-        c.setLineWidth(0.35)
-        c.setDash([6, 2, 1.5, 2])
-        c.line((ox - 3) * RL_MM, (oy + vh / 2) * RL_MM, (ox + vw + 3) * RL_MM, (oy + vh / 2) * RL_MM)
-        c.line((ox + vw / 2) * RL_MM, (oy - 3) * RL_MM, (ox + vw / 2) * RL_MM, (oy + vh + 3) * RL_MM)
-        c.setDash()
-
-        c.setFillColor(HexColor("#1e293b"))
-        c.setFont("Helvetica-Bold", 8)
-        c.drawString(ox * RL_MM, (oy - 5.5) * RL_MM, label)
-
-    draw_pdf_view("FRONT ELEVATION", front, front_ox, front_oy)
-    draw_pdf_view("TOP PLAN", top, top_ox, top_oy)
-    draw_pdf_view("RIGHT SIDE", side, side_ox, side_oy)
-    if "iso" in views:
-        draw_pdf_view("ISOMETRIC", views["iso"], iso_ox, iso_oy)
-
-    # Dimensions
-    c.setStrokeColor(HexColor("#2563eb"))
-    c.setFillColor(HexColor("#1d4ed8"))
-    c.setLineWidth(0.55)
-    c.setFont("Helvetica-Bold", 7.5)
-
-    # Width on Front
-    yd = front_oy - 9.5
-    c.line(front_ox * RL_MM, (front_oy - 1) * RL_MM, front_ox * RL_MM, (yd - 2) * RL_MM)
-    c.line((front_ox + fw) * RL_MM, (front_oy - 1) * RL_MM, (front_ox + fw) * RL_MM, (yd - 2) * RL_MM)
-    c.line(front_ox * RL_MM, yd * RL_MM, (front_ox + fw) * RL_MM, yd * RL_MM)
-    c.drawCentredString((front_ox + fw / 2) * RL_MM, (yd + 1.4) * RL_MM, f"{dx:.1f} mm")
-
-    # Height on Front
-    xd = front_ox - 8.5
-    c.line((front_ox - 1) * RL_MM, front_oy * RL_MM, (xd - 2) * RL_MM, front_oy * RL_MM)
-    c.line((front_ox - 1) * RL_MM, (front_oy + fh) * RL_MM, (xd - 2) * RL_MM, (front_oy + fh) * RL_MM)
-    c.line(xd * RL_MM, front_oy * RL_MM, xd * RL_MM, (front_oy + fh) * RL_MM)
-    c.saveState()
-    c.translate((xd - 1.5) * RL_MM, (front_oy + fh / 2) * RL_MM)
-    c.rotate(90)
-    c.drawCentredString(0, 0, f"{dz:.1f} mm")
-    c.restoreState()
-
-    # Depth on Side
-    yd_s = side_oy - 9.5
-    c.line(side_ox * RL_MM, (side_oy - 1) * RL_MM, side_ox * RL_MM, (yd_s - 2) * RL_MM)
-    c.line((side_ox + sw) * RL_MM, (side_oy - 1) * RL_MM, (side_ox + sw) * RL_MM, (yd_s - 2) * RL_MM)
-    c.line(side_ox * RL_MM, yd_s * RL_MM, (side_ox + sw) * RL_MM, yd_s * RL_MM)
-    c.drawCentredString((side_ox + sw / 2) * RL_MM, (yd_s + 1.4) * RL_MM, f"{dy:.1f} mm")
-
-    # Title Block Box
-    tb_x0 = margin + 2
-    tb_y0 = margin + 2
-    tb_w = page_w - 2 * margin - 4
-    c.setFillColor(HexColor("#f8fafc"))
-    c.setStrokeColor(HexColor("#111827"))
-    c.setLineWidth(1.0)
-    c.rect(tb_x0 * RL_MM, tb_y0 * RL_MM, tb_w * RL_MM, title_block_h * RL_MM, fill=1, stroke=1)
-
-    col1_w = tb_w * 0.42
-    col2_w = tb_w * 0.30
-    col3_x = tb_x0 + col1_w + col2_w
-    c.setLineWidth(0.6)
-    c.line((tb_x0 + col1_w) * RL_MM, tb_y0 * RL_MM, (tb_x0 + col1_w) * RL_MM, (tb_y0 + title_block_h) * RL_MM)
-    c.line(col3_x * RL_MM, tb_y0 * RL_MM, col3_x * RL_MM, (tb_y0 + title_block_h) * RL_MM)
-
-    c.setFillColor(HexColor("#0f172a"))
-    c.setFont("Helvetica-Bold", 7.5)
-    c.drawString((tb_x0 + 3) * RL_MM, (tb_y0 + title_block_h - 5.5) * RL_MM, "MATERIAL & FINISH SCHEDULE")
-    c.setFont("Helvetica", 6.5)
-    c.setFillColor(HexColor("#334155"))
-    sched_rows = _material_schedule_lines(parts, applied_materials)[:4]
-    for idx, row in enumerate(sched_rows):
-        ry = tb_y0 + title_block_h - 10.5 - idx * 4.6
-        c.drawString((tb_x0 + 3) * RL_MM, ry * RL_MM, f"#{row['item']} {row['part']}: {row['material']} ({row['dims']})")
-
-    area_m2 = (dx * dz) / 1_000_000.0
-    area_sqft = area_m2 * 10.7639
-    note = _drawing_notes(sheet_mode, area_m2, options)
-    c.setFont("Helvetica", 6.2)
-    c.drawString((tb_x0 + 3) * RL_MM, (tb_y0 + 3.5) * RL_MM, note[:108])
-
-    c2x = tb_x0 + col1_w + 4.0
-    c.setFillColor(HexColor("#0f172a"))
-    c.setFont("Helvetica-Bold", 7.5)
-    c.drawString(c2x * RL_MM, (tb_y0 + title_block_h - 5.5) * RL_MM, "3RD ANGLE PROJECTION" if projection == "third_angle" else "1ST ANGLE PROJECTION")
-    c.setFont("Helvetica", 6.8)
-    c.setFillColor(HexColor("#334155"))
-    c.drawString(c2x * RL_MM, (tb_y0 + 21) * RL_MM, f"OVERALL: {dx:.1f} x {dy:.1f} x {dz:.1f} mm")
-    c.drawString(c2x * RL_MM, (tb_y0 + 16) * RL_MM, f"FACE AREA: {area_m2:.3f} m2 ({area_sqft:.2f} ft2)")
-    c.drawString(c2x * RL_MM, (tb_y0 + 11) * RL_MM, f"UNITS: MILLIMETERS | SHEET: {paper_key}")
-
-    project_name = str(options.get("projectName") or "SpaceCrafter Project")
-    dwg_no = str(options.get("drawingNumber") or "SPC-001")
-    author = str(options.get("author") or "SpaceCrafter Studio")
-    today_str = datetime.date.today().isoformat()
-    mode_badge = _mode_label(sheet_mode)
-
-    c.setFillColor(HexColor("#0f172a"))
-    c.setFont("Helvetica-Bold", 9.5)
-    c.drawString((col3_x + 4) * RL_MM, (tb_y0 + title_block_h - 6.5) * RL_MM, "SPACECRAFTER STUDIO")
-    c.setFillColor(HexColor("#2563eb"))
-    c.setFont("Helvetica-Bold", 7.5)
-    c.drawString((col3_x + 4) * RL_MM, (tb_y0 + title_block_h - 11.5) * RL_MM, mode_badge)
-    c.setFillColor(HexColor("#111827"))
-    c.setFont("Helvetica-Bold", 8.5)
-    c.drawString((col3_x + 4) * RL_MM, (tb_y0 + title_block_h - 18.0) * RL_MM, title[:32])
-    c.setFont("Helvetica", 7)
-    c.setFillColor(HexColor("#334155"))
-    c.drawString((col3_x + 4) * RL_MM, (tb_y0 + title_block_h - 23.5) * RL_MM, f"PROJECT: {project_name[:30]}")
-    c.drawString((col3_x + 4) * RL_MM, (tb_y0 + title_block_h - 29.0) * RL_MM, f"DWG: {dwg_no}   REV: {rev}")
-    c.drawString((col3_x + 4) * RL_MM, (tb_y0 + title_block_h - 34.5) * RL_MM, f"SCALE: 1:{scale:g}   DATE: {today_str}")
-    c.drawString((col3_x + 4) * RL_MM, (tb_y0 + title_block_h - 40.0) * RL_MM, f"DRAWN BY: {author[:26]}")
-
+    meta["svgPreview"] = _render_plot_svg(doc, page, recording)
     c.showPage()
     c.save()
-
-    _, meta = _build_sheet_svg_and_meta(shape, parts, options, applied_materials)
-    meta["format"] = "pdf"
     return meta
 
 

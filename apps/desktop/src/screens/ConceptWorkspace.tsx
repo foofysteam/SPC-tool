@@ -15,6 +15,7 @@ import {
 } from '@spc/shared';
 import { MAX_CONCEPT_PDF_PAGES, PdfIngestPanel } from '../components/PdfIngestPanel';
 import { ScaleCalibrator } from '../components/ScaleCalibrator';
+import { StudioFilePicker } from '../components/StudioFilePicker';
 import { ViewportBoundary } from '../components/ViewportBoundary';
 import { ApiRequestError, assetsApi, conceptsApi, dfmApi, kbApi } from '../lib/api';
 import { useAuth } from '../state/auth';
@@ -811,21 +812,13 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
               <div className="concepts-uploads">
                 {(Object.keys(UPLOADS) as UploadKind[]).map((kind) => (
                   <div key={kind}>
-                    <label className="concepts-file">
-                      Upload {UPLOADS[kind]}
-                      <input
-                        type="file"
-                        disabled={referenceLocked}
-                        accept={
-                          kind === 'brand_pdf' ? 'application/pdf,.pdf' : IMAGE_TYPES.join(',')
-                        }
-                        onChange={(e) => {
-                          const file = e.currentTarget.files?.[0];
-                          e.currentTarget.value = '';
-                          if (file) void upload(kind, file);
-                        }}
-                      />
-                    </label>
+                    <StudioFilePicker
+                      label={`Upload ${UPLOADS[kind]}`}
+                      kind={kind === 'brand_pdf' ? 'pdf' : 'image'}
+                      disabled={referenceLocked}
+                      accept={kind === 'brand_pdf' ? 'application/pdf,.pdf' : IMAGE_TYPES.join(',')}
+                      onFile={(file) => upload(kind, file)}
+                    />
                     {referenceBusy === kind && <p role="status">Uploading {UPLOADS[kind]}…</p>}
                     {uploadFailure?.kind === kind && (
                       <Message

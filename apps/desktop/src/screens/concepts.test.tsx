@@ -186,7 +186,33 @@ it('rejects invalid PDFs at the chooser and keeps saved extraction separate from
         selectedPages: body.selectedPages,
         workerEngine: 'pymupdf',
         pageCount: 6,
-        pages: [{ pageNumber: 2, extractedColorsHex: [] }],
+        pages:
+          attempts === 1
+            ? [
+                {
+                  pageNumber: 2,
+                  extractedColorsHex: [],
+                  tableExtraction: {
+                    status: 'complete',
+                    tables: [
+                      {
+                        rows: [
+                          ['Sign type', 'Finish'],
+                          ['Halo letters', 'Satin brass'],
+                        ],
+                      },
+                    ],
+                    truncated: true,
+                  },
+                },
+              ]
+            : [
+                {
+                  pageNumber: 4,
+                  extractedColorsHex: [],
+                  tableExtraction: { status: 'unavailable' },
+                },
+              ],
         brief: { summary: attempts === 1 ? 'Saved brief' : 'Updated brief' },
       },
     };
@@ -215,6 +241,9 @@ it('rejects invalid PDFs at the chooser and keeps saved extraction separate from
   await user.type(pages, '2');
   await user.click(screen.getByRole('button', { name: 'Extract brief' }));
   expect(await screen.findByText('Saved brief')).toBeInTheDocument();
+  const table = screen.getByRole('table', { name: /page 2.*table 1/i });
+  expect(within(table).getByRole('cell', { name: 'Satin brass' })).toBeVisible();
+  expect(screen.getByText(/table excerpts were shortened on page 2/i)).toBeVisible();
   await user.click(screen.getByRole('checkbox', { name: /page 2/i }));
   expect(screen.getByText('Saved brief')).toBeInTheDocument();
   expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/ingest-pdf'))).toHaveLength(1);
@@ -222,10 +251,13 @@ it('rejects invalid PDFs at the chooser and keeps saved extraction separate from
   await user.click(screen.getByRole('button', { name: 'Extract brief' }));
   expect(await screen.findByText(/could not extract these pages/i)).toBeVisible();
   expect(screen.getByText('Saved brief')).toBeVisible();
+  expect(table).toBeVisible();
   expect(screen.queryByText(/python traceback/i)).not.toBeInTheDocument();
   await user.click(screen.getByRole('button', { name: 'Retry extraction' }));
   expect(await screen.findByText('Updated brief')).toBeVisible();
   expect(screen.getByRole('heading', { name: /saved extraction.*4/i })).toBeVisible();
+  expect(screen.getByText(/table extraction unavailable on page 4/i)).toBeVisible();
+  expect(screen.queryByRole('table')).not.toBeInTheDocument();
 });
 
 it('bounds advisory findings and compiled prompts to the submitted draft', async () => {

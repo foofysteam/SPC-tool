@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useId, useMemo, useRef, useState } from 'react';
 import type {
   CadExportDto,
   CadSessionDto,
@@ -7,6 +7,8 @@ import type {
   SheetProjection,
   SheetSize,
 } from '@spc/shared';
+import { useStudioPreference } from '../../lib/use-studio-preference';
+import { ShopDxfPreview } from './ShopDxfPreview';
 import './output-panels.css';
 
 /** Workspace-owned model context, distinct from an editable drawing title-block mark. */
@@ -20,7 +22,7 @@ export interface StudioOutputPanelProps {
   busy: boolean;
   revision?: StudioOutputRevision;
   /** Callbacks reject on failure so a panel can offer local recovery. */
-  onDownloadBinary: (path: string, filename: string) => Promise<void>;
+  onDownloadBinary: (path: string, filename: string) => Promise<void | boolean>;
 }
 
 export interface SheetExporterPanelProps extends StudioOutputPanelProps {
@@ -32,6 +34,8 @@ export interface SheetExporterPanelProps extends StudioOutputPanelProps {
   svgPreview: string | null;
   onGenerateSheet: (opts: Partial<SheetExportRequest>) => Promise<void>;
   onPreviewSvg: (exp: CadExportDto) => Promise<void>;
+  /** Loads authenticated bytes for a DXF from this drawing history. */
+  onLoadDxf?: (row: CadExportDto) => Promise<ArrayBuffer>;
 }
 
 const DRAWING_INTENTS = {
@@ -71,14 +75,17 @@ export function useOutputAction<Key extends string>() {
 
   async function run(
     key: Key,
-    task: () => Promise<void>,
+    task: () => Promise<void | boolean>,
     messages: { pending: string; success: string; error: string },
   ) {
     if (inFlight.current) return false;
     inFlight.current = true;
     setState({ key, phase: 'pending', message: messages.pending });
     try {
-      await task();
+      if ((await task()) === false) {
+        setState(null);
+        return false;
+      }
       setState({ key, phase: 'success', message: messages.success });
       return true;
     } catch {
@@ -138,6 +145,7 @@ function DrawingPanel({
   svgPreview,
   onGenerateSheet,
   onPreviewSvg,
+  onLoadDxf,
   onDownloadBinary,
 }: SheetExporterPanelProps) {
   const purposeGroup = useId();
@@ -148,7 +156,7 @@ function DrawingPanel({
   ][];
   const [format, setFormat] = useState<SheetExportFormat>('svg');
   const [projection, setProjection] = useState<SheetProjection>('third_angle');
-  const [sheetSize, setSheetSize] = useState<SheetSize>('A3');
+  const [sheetSize, setSheetSize] = useStudioPreference('paperSize', 'A3');
   const [intent, setIntent] = useState<DrawingIntent>('review');
   const [title, setTitle] = useState(session.name);
   const [clientName, setClientName] = useState('');
@@ -348,16 +356,13 @@ function DrawingPanel({
               </p>
             </div>
           ) : (
-            <ul className="output-list">
-              {exportsList.map((exp) => (
-                <DrawingRow
-                  key={exp.id}
-                  exp={exp}
-                  onPreviewSvg={onPreviewSvg}
-                  onDownloadBinary={onDownloadBinary}
-                />
-              ))}
-            </ul>
+            <DrawingHistory
+              key={session.revisionId}
+              exportsList={exportsList}
+              onPreviewSvg={onPreviewSvg}
+              onLoadDxf={onLoadDxf}
+              onDownloadBinary={onDownloadBinary}
+            />
           )}
         </section>
       </div>
@@ -411,12 +416,51 @@ function DrawingPreview({ svg }: { svg: string }) {
   );
 }
 
+function DrawingHistory({
+  exportsList,
+  onPreviewSvg,
+  onLoadDxf,
+  onDownloadBinary,
+}: Pick<
+  SheetExporterPanelProps,
+  'exportsList' | 'onPreviewSvg' | 'onLoadDxf' | 'onDownloadBinary'
+>) {
+  const [openDxf, setOpenDxf] = useState<string | null>(null);
+  return (
+    <ul className="output-list">
+      {exportsList.map((exp) => {
+        const loader = exp.format === 'dxf' ? onLoadDxf : undefined;
+        return (
+          <DrawingRow
+            key={exp.id}
+            exp={exp}
+            onPreviewSvg={onPreviewSvg}
+            onDownloadBinary={onDownloadBinary}
+            onToggleDxf={loader ? () => setOpenDxf(openDxf === exp.id ? null : exp.id) : undefined}
+            dxfPreview={
+              loader && openDxf === exp.id ? <ShopDxfPreview row={exp} loadBytes={loader} /> : null
+            }
+          />
+        );
+      })}
+    </ul>
+  );
+}
+
 function DrawingRow({
   exp,
   onPreviewSvg,
   onDownloadBinary,
-}: Pick<SheetExporterPanelProps, 'onPreviewSvg' | 'onDownloadBinary'> & { exp: CadExportDto }) {
+  onToggleDxf,
+  dxfPreview,
+}: Pick<SheetExporterPanelProps, 'onPreviewSvg' | 'onDownloadBinary'> & {
+  exp: CadExportDto;
+  onToggleDxf?: () => void;
+  dxfPreview?: ReactNode;
+}) {
   const action = useOutputAction<'preview' | 'download'>();
+  const previewId = useId();
+  const dxfLabel = dxfPreview ? 'Close DXF preview' : 'Preview DXF';
   const previewLabel = action.failed('preview') ? 'Retry preview' : 'Preview';
   const downloadLabel = action.failed('download') ? 'Retry download' : 'Download';
   return (
@@ -453,6 +497,18 @@ function DrawingRow({
             {previewLabel}
           </button>
         )}
+        {onToggleDxf && (
+          <button
+            type="button"
+            className="output-button"
+            aria-label={`${dxfLabel} ${exp.filename}`}
+            aria-expanded={!!dxfPreview}
+            aria-controls={previewId}
+            onClick={onToggleDxf}
+          >
+            {dxfLabel}
+          </button>
+        )}
         <button
           type="button"
           className="output-button"
@@ -470,6 +526,11 @@ function DrawingRow({
         </button>
       </div>
       <OutputActionStatus state={action.state} />
+      {onToggleDxf && (
+        <div id={previewId} hidden={!dxfPreview}>
+          {dxfPreview}
+        </div>
+      )}
     </li>
   );
 }

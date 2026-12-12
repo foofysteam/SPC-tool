@@ -156,7 +156,7 @@
   color: var(--output-teal);
 }
 
-.output-panel input[type='radio'] {
+.output-panel input:is([type='radio'], [type='checkbox']) {
   width: auto;
   margin: 0;
   accent-color: var(--output-teal);
@@ -173,7 +173,7 @@
 }
 
 .output-panel select,
-.output-panel input:not([type='radio']) {
+.output-panel input:not([type='radio'], [type='checkbox']) {
   min-width: 0;
   min-height: 33px;
   border: 1px solid var(--output-control);
@@ -351,4 +351,59 @@
   border-radius: 6px;
   background: #fff;
   object-fit: contain;
+}
+
+.output-dxf-preview {
+  display: grid;
+  min-width: 0;
+  gap: 7px;
+}
+
+.output-dxf-preview h4 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.output-dxf-canvas {
+  width: 100%;
+  height: clamp(14rem, 38vh, 26rem);
+  overflow: hidden;
+  border-radius: 6px;
+  background: #000;
+}
+
+.output-dxf-canvas[data-ready='false'] {
+  visibility: hidden;
+}
+
+.output-dxf-canvas[hidden] {
+  display: none !important;
+}
+
+.output-dxf-layers {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--output-line);
+  border-radius: 6px;
+}
+
+.output-dxf-layers legend {
+  padding: 0 4px;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.output-dxf-layer-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+
+.output-dxf-layer-list label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  cursor: pointer;
 }

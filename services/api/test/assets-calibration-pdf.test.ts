@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { PdfComputeClient } from '../src/compute/pdf-client';
+import { ModelRouter } from '../src/model-router';
 import { createTestEnv, type TestEnv } from './helpers';
 import { pdfFixture, pngFixture } from './reference-fixtures';
 
@@ -11,7 +13,7 @@ afterEach(async () => {
 });
 
 const pythonBin = process.env.PYTHON_BIN ?? 'python3';
-const hasPdfRuntime = spawnSync(pythonBin, ['-c', 'import pymupdf']).status === 0;
+const hasPdfRuntime = spawnSync(pythonBin, ['-c', 'import pymupdf, pdfplumber']).status === 0;
 
 describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () => {
   it('supports 2-step signed upload, private download URLs, and enforces tenant isolation', async () => {
@@ -278,9 +280,9 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
   });
 
   it.skipIf(!hasPdfRuntime)(
-    'ingests a brand PDF via the Python compute worker and extracts thumbnails, colors, and dimensions',
+    'extracts thumbnails, colors, dimensions, and selected-page tables after upload',
     async () => {
-      const pdfB64 = pdfFixture().toString('base64');
+      const pdfB64 = pdfFixture(true).toString('base64');
       env = await createTestEnv({ PYTHON_BIN: pythonBin });
       const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
         name: 'PDF Org',
@@ -307,6 +309,7 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
         },
       );
       expect(pdfAsset.status).toBe(201);
+      expect(pdfAsset.json.asset.metadata?.pdf).toBeUndefined();
 
       const ingestRes = await env.api(
         designer.tokens.accessToken,
@@ -325,7 +328,22 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
       expect(ingestRes.json.pdf.brief.warning).toMatch(
         /synthesis is unavailable.*extracted PDF pages are still available/i,
       );
-      expect(ingestRes.json.pdf.pages[0]).toMatchObject({ pageNumber: 1 });
+      const extractedPage = {
+        pageNumber: 1,
+        tableExtraction: {
+          status: 'complete',
+          tables: [
+            {
+              rows: [
+                ['Element', 'Finish'],
+                ['Halo sign', 'Satin brass'],
+              ],
+            },
+          ],
+          truncated: false,
+        },
+      };
+      expect(ingestRes.json.pdf.pages[0]).toMatchObject(extractedPage);
       const list = await env.api(
         designer.tokens.accessToken,
         'GET',
@@ -334,6 +352,10 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
       expect(
         list.json.assets.find((a: { kind: string }) => a.kind === 'pdf_page_preview'),
       ).toMatchObject({ mimeType: 'image/png', widthPx: 720, heightPx: 540 });
+      expect(
+        list.json.assets.find((a: { kind: string }) => a.kind === 'brand_pdf').metadata.pdf
+          .pages[0],
+      ).toMatchObject(extractedPage);
 
       const invalidPage = await env.api(
         designer.tokens.accessToken,
@@ -351,6 +373,129 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
       expect(afterFailure.json.assets).toHaveLength(2);
     },
   );
+
+  it('passes page-attributed table data into synthesis and only the concept’s selected pages to prompt compilation', async () => {
+    const png = pngFixture().toString('base64');
+    const summary = {
+      colorsHex: [],
+      fonts: [],
+      dimensionsMentioned: [],
+      combinedText: 'Brand text',
+    };
+    const pages = ['Satin brass', 'Blue enamel'].map((finish, index) => ({
+      pageNumber: index + 1,
+      widthPt: 400,
+      heightPt: 300,
+      thumbnailBase64: png,
+      textPreview: `Preview ${index + 1}`,
+      extractedColorsHex: [],
+      fonts: [],
+      imageCount: 0,
+      tableExtraction: {
+        status: 'complete' as const,
+        tables: [
+          {
+            rows: [
+              ['Sign type', 'Finish'],
+              ['Halo letters', finish],
+            ],
+          },
+        ],
+        truncated: false,
+      },
+    }));
+    const ingestPdf = vi.fn<PdfComputeClient['ingestPdf']>().mockResolvedValue({
+      workerEngine: 'fake-parser',
+      pageCount: 2,
+      selectedPages: [1, 2],
+      pages,
+      summary,
+    });
+    const modelRouter = new ModelRouter([]);
+    const generate = vi
+      .spyOn(modelRouter, 'generate')
+      .mockImplementation(async ({ task, prompt }) => ({
+        provider: 'gemini',
+        model: 'test',
+        text:
+          task === 'pdf-brief-extraction'
+            ? '{"summary":"Aggregate notes: Satin brass and Blue enamel."}'
+            : prompt,
+      }));
+    vi.spyOn(modelRouter, 'generateImage').mockResolvedValue({
+      provider: 'gemini',
+      model: 'test-image',
+      imageBase64: png,
+      mimeType: 'image/png',
+    });
+    env = await createTestEnv({}, { pdfCompute: { ingestPdf }, modelRouter });
+    const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
+      name: 'PDF',
+      kind: 'client',
+    });
+    const project = await env.api(env.adminToken, 'POST', '/v1/admin/projects', {
+      name: 'Brand',
+      orgId: org.json.org.id,
+    });
+    const projectPath = `/v1/projects/${project.json.project.id}`;
+    const upload = await env.api(env.adminToken, 'POST', `${projectPath}/assets`, {
+      kind: 'brand_pdf',
+      filename: 'brand.pdf',
+      mimeType: 'application/pdf',
+      dataBase64: pdfFixture().toString('base64'),
+    });
+    expect(upload.status).toBe(201);
+    expect(ingestPdf).not.toHaveBeenCalled();
+    const brandPdfAssetId = upload.json.asset.id;
+    const ingest = await env.api(
+      env.adminToken,
+      'POST',
+      `${projectPath}/assets/${brandPdfAssetId}/ingest-pdf`,
+      { selectedPages: [1, 2], synthesizeBrief: true },
+    );
+    expect(ingest.status).toBe(200);
+    expect(ingest.json.pdf.pages[0].tableExtraction).toEqual(pages[0]?.tableExtraction);
+    const synthesis = generate.mock.calls[0]?.[0];
+    expect(synthesis?.task).toBe('pdf-brief-extraction');
+    expect(synthesis?.prompt).toContain(
+      'Page 1, table 1:\n["Sign type","Finish"]\n["Halo letters","Satin brass"]',
+    );
+    expect(synthesis?.prompt).toContain(
+      'Page 2, table 1:\n["Sign type","Finish"]\n["Halo letters","Blue enamel"]',
+    );
+
+    const input = {
+      prompt: 'A new storefront concept',
+      archetypeId: 'halo_channel_letter',
+      environment: 'indoor',
+      dimensionsMm: { width: 1500, height: 420, depth: 50 },
+      materialId: 'ss-304',
+      thicknessMm: 1.5,
+      finishId: 'brushed-metal',
+      brandPdfAssetId,
+      selectedPdfPages: [2],
+    };
+    const compile = await env.api(env.adminToken, 'POST', `${projectPath}/concepts/generate`, {
+      ...input,
+      compileOnly: true,
+    });
+    expect(compile.status).toBe(201);
+    expect(compile.json.concept.compiledPrompt).toContain('Page 2, table 1');
+    expect(compile.json.concept.compiledPrompt).toContain('Blue enamel');
+    expect(compile.json.concept.compiledPrompt).not.toContain('Satin brass');
+    const concept = await env.api(
+      env.adminToken,
+      'POST',
+      `${projectPath}/concepts/generate`,
+      input,
+    );
+    expect(concept.status).toBe(201);
+    const compilation = generate.mock.calls[1]?.[0];
+    expect(compilation?.task).toBe('prompt-compilation');
+    expect(compilation?.prompt).toContain('Page 2, table 1');
+    expect(compilation?.prompt).toContain('Blue enamel');
+    expect(compilation?.prompt).not.toContain('Satin brass');
+  });
 
   it('keeps uploaded PDFs downloadable when extraction is unavailable and returns a safe support reference', async () => {
     env = await createTestEnv({ PYTHON_BIN: '/private/internal/path/no-python' });

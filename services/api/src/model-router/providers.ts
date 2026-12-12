@@ -1,3 +1,5 @@
+import { ApiError as GeminiApiError, GoogleGenAI, Modality } from '@google/genai';
+import OpenAI, { APIError as OpenAiApiError, toFile } from 'openai';
 import {
   MissingApiKeyError,
   ModelProviderError,
@@ -25,14 +27,17 @@ export interface ProviderOptions {
   fetchFn?: typeof fetch;
 }
 
-async function parseErrorMessage(res: Response): Promise<string> {
-  const raw = await res.text().catch(() => '');
+function upstreamErrorMessage(raw: string, fallback = ''): string {
   try {
     const parsed = JSON.parse(raw) as { error?: { message?: string }; message?: string };
-    return parsed.error?.message ?? parsed.message ?? (raw || res.statusText);
+    return parsed.error?.message ?? parsed.message ?? (raw || fallback);
   } catch {
-    return raw || res.statusText;
+    return raw || fallback;
   }
+}
+
+async function parseErrorMessage(res: Response): Promise<string> {
+  return upstreamErrorMessage(await res.text().catch(() => ''), res.statusText);
 }
 
 export class GeminiProvider implements ModelProvider {
@@ -59,6 +64,7 @@ export class GeminiProvider implements ModelProvider {
   }
 
   private readonly fetchFn: typeof fetch;
+  private imageClient?: GoogleGenAI;
 
   isConfigured(): boolean {
     return Boolean(this.apiKey);
@@ -120,6 +126,17 @@ export class GeminiProvider implements ModelProvider {
 
   async generateImage(request: ImageGenerationRequest): Promise<ImageGenerationResponse> {
     if (!this.apiKey) throw new MissingApiKeyError('gemini', this.envVar);
+    const client = (this.imageClient ??= new GoogleGenAI({
+      apiKey: this.apiKey,
+      vertexai: false,
+      httpOptions: {
+        baseUrl: 'https://generativelanguage.googleapis.com',
+        apiVersion: 'v1beta',
+        fetch: this.fetchFn,
+        // The router owns fallback; don't implicitly retry billable image requests.
+        retryOptions: { attempts: 1 },
+      },
+    }));
 
     const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
       {
@@ -135,34 +152,22 @@ export class GeminiProvider implements ModelProvider {
       parts.push({ inlineData: { mimeType: ref.mimeType, data: ref.base64 } });
     }
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.resolvedImageModel)}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
-    const res = await this.fetchFn(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
+    const response = await client.models
+      .generateContent({
+        model: this.resolvedImageModel,
         contents: [{ role: 'user', parts }],
-        generationConfig: {
-          responseModalities: ['IMAGE', 'TEXT'],
+        config: {
+          responseModalities: [Modality.IMAGE, Modality.TEXT],
           ...(request.aspectRatio ? { imageConfig: { aspectRatio: request.aspectRatio } } : {}),
         },
-      }),
-    });
-
-    if (!res.ok) {
-      throw new ModelProviderError('gemini', await parseErrorMessage(res), res.status);
-    }
-
-    const json = (await res.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{
-            text?: string;
-            inlineData?: { mimeType?: string; data?: string };
-          }>;
-        };
-      }>;
-    };
-    const responseParts = json.candidates?.[0]?.content?.parts ?? [];
+      })
+      .catch((error: unknown) => {
+        if (error instanceof GeminiApiError) {
+          throw new ModelProviderError('gemini', upstreamErrorMessage(error.message), error.status);
+        }
+        throw error;
+      });
+    const responseParts = response.candidates?.[0]?.content?.parts ?? [];
     const imgPart = responseParts.find((p) => p.inlineData?.data);
     if (!imgPart?.inlineData?.data) {
       throw new ModelProviderError('gemini', 'Gemini did not return image bytes in response');
@@ -202,6 +207,7 @@ export class OpenAiProvider implements ModelProvider {
   }
 
   private readonly fetchFn: typeof fetch;
+  private imageClient?: OpenAI;
 
   isConfigured(): boolean {
     return Boolean(this.apiKey);
@@ -270,6 +276,16 @@ export class OpenAiProvider implements ModelProvider {
 
   async generateImage(request: ImageGenerationRequest): Promise<ImageGenerationResponse> {
     if (!this.apiKey) throw new MissingApiKeyError('openai', this.envVar);
+    const client = (this.imageClient ??= new OpenAI({
+      apiKey: this.apiKey,
+      baseURL: 'https://api.openai.com/v1',
+      adminAPIKey: null,
+      organization: null,
+      project: null,
+      fetch: this.fetchFn,
+      // The router owns fallback; don't implicitly retry billable image requests.
+      maxRetries: 0,
+    }));
 
     const sizeMap: Record<NonNullable<ImageGenerationRequest['aspectRatio']>, string> = {
       '1:1': '1024x1024',
@@ -286,50 +302,40 @@ export class OpenAiProvider implements ModelProvider {
     const refs = (request.references ?? []).filter((r) => r.role !== 'site_mask');
     const mask = (request.references ?? []).find((r) => r.role === 'site_mask');
 
-    let res: Response;
-    if (refs.length > 0) {
-      const form = new FormData();
-      form.append('model', this.resolvedImageModel);
-      form.append('prompt', fullPrompt);
-      form.append('size', size);
-      for (let i = 0; i < refs.length; i++) {
-        const ref = refs[i]!;
-        const bytes = Buffer.from(ref.base64, 'base64');
-        const ext = ref.mimeType.includes('jpeg') ? 'jpg' : 'png';
-        form.append('image[]', new Blob([bytes], { type: ref.mimeType }), `ref-${i}.${ext}`);
+    let response: Response;
+    try {
+      if (refs.length > 0) {
+        const image = await Promise.all(
+          refs.map((ref, i) => {
+            const ext = ref.mimeType.includes('jpeg') ? 'jpg' : 'png';
+            return toFile(Buffer.from(ref.base64, 'base64'), `ref-${i}.${ext}`, {
+              type: ref.mimeType,
+            });
+          }),
+        );
+        const maskFile = mask
+          ? await toFile(Buffer.from(mask.base64, 'base64'), 'mask.png', { type: mask.mimeType })
+          : undefined;
+        response = await client.images
+          .edit({ model: this.resolvedImageModel, prompt: fullPrompt, size, image, mask: maskFile })
+          .asResponse();
+      } else {
+        response = await client.images
+          .generate({ model: this.resolvedImageModel, prompt: fullPrompt, size, n: 1 })
+          .asResponse();
       }
-      if (mask) {
-        const maskBytes = Buffer.from(mask.base64, 'base64');
-        form.append('mask', new Blob([maskBytes], { type: mask.mimeType }), 'mask.png');
+    } catch (error) {
+      if (error instanceof OpenAiApiError && error.status !== undefined) {
+        const body = error.error as { message?: unknown } | undefined;
+        const message =
+          typeof body?.message === 'string' ? body.message : error.message.replace(/^\d{3} /, '');
+        throw new ModelProviderError('openai', message, error.status);
       }
-      res = await this.fetchFn('https://api.openai.com/v1/images/edits', {
-        method: 'POST',
-        headers: { authorization: `Bearer ${this.apiKey}` },
-        body: form,
-      });
-    } else {
-      res = await this.fetchFn('https://api.openai.com/v1/images/generations', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          authorization: `Bearer ${this.apiKey}`,
-        },
-        body: JSON.stringify({
-          model: this.resolvedImageModel,
-          prompt: fullPrompt,
-          size,
-          n: 1,
-        }),
-      });
+      throw error;
     }
 
-    if (!res.ok) {
-      throw new ModelProviderError('openai', await parseErrorMessage(res), res.status);
-    }
-
-    const json = (await res.json()) as {
-      data?: Array<{ b64_json?: string; url?: string; revised_prompt?: string }>;
-    };
+    // Keep reading JSON even if a fetchFn response has no application/json header.
+    const json = (await response.json()) as OpenAI.ImagesResponse;
     const first = json.data?.[0];
     let imageBase64 = first?.b64_json;
     if (!imageBase64 && first?.url) {

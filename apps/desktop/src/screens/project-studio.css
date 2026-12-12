@@ -474,6 +474,42 @@
   color: var(--sc-muted);
   font-size: 0.78rem;
 }
+.sc-mesh-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 6px 0;
+}
+.sc-mesh-tools .btn {
+  min-height: 34px;
+}
+.sc-mesh-tools .btn[aria-pressed='true'] {
+  border-color: var(--sc-accent);
+  background: #e2efe9;
+}
+.sc-mesh-tools p {
+  margin: 0;
+  color: var(--sc-muted);
+  font-size: 0.79rem;
+}
+.sc-mesh-crosshair {
+  position: absolute;
+  z-index: 1;
+  transform: translate(-50%, -50%);
+  width: 30px;
+  height: 30px;
+  border: 1px solid #e5f5a1;
+  border-radius: 50%;
+  background: #192b26;
+  color: #e5f5a1;
+  font-size: 20px;
+  line-height: 1;
+}
+.sc-mesh-crosshair:not(:focus) {
+  opacity: 0;
+  pointer-events: none;
+}
 .sc-model-stage {
   height: clamp(330px, 58vh, 610px);
   position: relative;

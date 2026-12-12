@@ -1,10 +1,20 @@
-import { OrbitControls, Grid } from '@react-three/drei';
+import {
+  Bvh,
+  CameraControls,
+  GizmoHelper,
+  GizmoViewport,
+  Grid,
+  Line,
+  OrbitControls,
+} from '@react-three/drei';
 import { Canvas, useThree, type ThreeEvent } from '@react-three/fiber';
-import { useEffect, useRef, useState, type ComponentRef } from 'react';
+import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { cadPreviewDistanceMm, snapCadMeshPoint } from './cad-mesh-measurement';
 
 export type CameraPreset = 'three_quarter' | 'front' | 'top' | 'side' | 'fit';
+type MeshMeasurement = number | 'first' | 'miss' | null;
 
 export interface CadViewportProps {
   glbBytes?: ArrayBuffer | null;
@@ -13,6 +23,10 @@ export interface CadViewportProps {
   cameraPreset?: CameraPreset;
   presetTrigger?: number;
   onSelectPartFace?: (partId: string, faceId: string | null) => void;
+  measuring?: boolean;
+  measureTarget?: { x: number; y: number };
+  onMeasure?: (state: MeshMeasurement) => void;
+  onReady?: (ready: boolean) => void;
 }
 
 function parseNodeIdentity(name: string): { partId: string; faceId: string | null } {
@@ -31,6 +45,10 @@ interface LoadedModelProps {
   cameraPreset: CameraPreset;
   presetTrigger: number;
   onSelectPartFace?: (partId: string, faceId: string | null) => void;
+  measuring: boolean;
+  measureTarget?: CadViewportProps['measureTarget'];
+  onMeasure?: CadViewportProps['onMeasure'];
+  onReady?: CadViewportProps['onReady'];
 }
 
 function LoadedModel({
@@ -40,106 +58,201 @@ function LoadedModel({
   cameraPreset,
   presetTrigger,
   onSelectPartFace,
+  measuring,
+  measureTarget,
+  onMeasure,
+  onReady,
 }: LoadedModelProps) {
-  const { camera } = useThree();
-  const controlsRef = useRef<ComponentRef<typeof OrbitControls> | null>(null);
-  const groupRef = useRef<THREE.Group | null>(null);
+  const aspect = useThree(({ size }) => size.width / Math.max(1, size.height));
+  const camera = useThree(({ camera }) => camera);
+  const controlsRef = useRef<ComponentRef<typeof CameraControls> | null>(null);
   const [sceneObj, setSceneObj] = useState<THREE.Group | null>(null);
+  const [points, setPoints] = useState<THREE.Vector3[]>([]);
+  const previous = useRef<THREE.Vector3 | null>(null);
+  const lastMeasureTarget = useRef<CadViewportProps['measureTarget']>(undefined);
+  const [loadError, setLoadError] = useState(false);
+
+  useEffect(() => {
+    if (!measuring) {
+      previous.current = null;
+      setPoints([]);
+    }
+  }, [measuring]);
+
+  useEffect(() => {
+    if (!sceneObj) return;
+    onReady?.(true);
+    return () => onReady?.(false);
+  }, [onReady, sceneObj]);
 
   useEffect(() => {
     let cancelled = false;
+    let dispose: (() => void) | undefined;
     const loader = new GLTFLoader();
     const copy = glbBytes.slice(0);
     loader.parse(
       copy,
       '',
       (gltf) => {
-        if (!cancelled) setSceneObj(gltf.scene);
+        const release = modelDisposer(gltf.scene);
+        if (cancelled) release();
+        else {
+          // Worker vertices keep OCCT's Z-up coordinates. Rotate only the
+          // preview so Front/Top/Side match the drawing's projection axes.
+          gltf.scene.rotateX(-Math.PI / 2);
+          gltf.scene.updateMatrixWorld(true);
+          dispose = release;
+          setSceneObj(gltf.scene);
+        }
       },
-      (err) => {
-        console.error('Failed to parse GLB', err);
+      () => {
+        if (!cancelled) setLoadError(true);
       },
     );
     return () => {
       cancelled = true;
+      dispose?.();
     };
   }, [glbBytes]);
 
   useEffect(() => {
-    const root = groupRef.current;
-    if (!root || !sceneObj) return;
-    while (root.children.length > 0) {
-      root.remove(root.children[0]!);
-    }
-    const clone = sceneObj.clone(true);
-    clone.traverse((child: THREE.Object3D) => {
-      if ((child as THREE.Mesh).isMesh) {
-        const mesh = child as THREE.Mesh;
-        const { partId, faceId } = parseNodeIdentity(mesh.name || mesh.parent?.name || '');
-        const mat = mesh.material;
-        if (mat instanceof THREE.MeshStandardMaterial) {
-          const clonedMat = mat.clone();
-          const isFaceSelected = selectedFaceId && faceId === selectedFaceId;
-          const isPartSelected = selectedPartId && partId === selectedPartId && !selectedFaceId;
-          if (isFaceSelected) {
-            clonedMat.emissive = new THREE.Color('#6c8cff');
-            clonedMat.emissiveIntensity = 0.45;
-          } else if (isPartSelected) {
-            clonedMat.emissive = new THREE.Color('#4a6cf7');
-            clonedMat.emissiveIntensity = 0.22;
-          }
-          mesh.material = clonedMat;
-        }
-      }
+    const restore: (() => void)[] = [];
+    sceneObj?.traverse((child) => {
+      if (!(child instanceof THREE.Mesh) || !(child.material instanceof THREE.MeshStandardMaterial))
+        return;
+      const { partId, faceId } = parseNodeIdentity(child.name || child.parent?.name || '');
+      const isFace = !!selectedFaceId && faceId === selectedFaceId && partId === selectedPartId;
+      const isPart = !selectedFaceId && partId === selectedPartId;
+      if (!isFace && !isPart) return;
+      const base = child.material;
+      const highlight = base.clone();
+      highlight.emissive.set(isFace ? '#6c8cff' : '#4a6cf7');
+      highlight.emissiveIntensity = isFace ? 0.45 : 0.22;
+      child.material = highlight;
+      restore.push(() => {
+        child.material = base;
+        highlight.dispose();
+      });
     });
-    root.add(clone);
+    return () => restore.forEach((cleanup) => cleanup());
   }, [sceneObj, selectedPartId, selectedFaceId]);
 
   useEffect(() => {
-    const root = groupRef.current;
-    if (!root || root.children.length === 0) return;
-    const box = new THREE.Box3().setFromObject(root);
+    const controls = controlsRef.current;
+    if (!sceneObj || !controls || !Number.isFinite(aspect) || aspect <= 0) return;
+    const box = new THREE.Box3().setFromObject(sceneObj);
     if (box.isEmpty()) return;
-    const center = new THREE.Vector3();
-    const size = new THREE.Vector3();
-    box.getCenter(center);
-    box.getSize(size);
-    const maxDim = Math.max(size.x, size.y, size.z, 0.2);
-    const dist = maxDim * 1.9;
+    const sphere = box.getBoundingSphere(new THREE.Sphere());
+    const vertical = THREE.MathUtils.degToRad(42 / 2);
+    const limiting = Math.min(vertical, Math.atan(Math.tan(vertical) * aspect));
+    const dist = Math.max(0.03, (sphere.radius * 1.15) / Math.sin(limiting));
+    const center = sphere.center;
 
     let offset = new THREE.Vector3(0.8, 0.55, 1.0).normalize().multiplyScalar(dist);
     if (cameraPreset === 'front') {
       offset = new THREE.Vector3(0, 0, dist);
     } else if (cameraPreset === 'top') {
-      offset = new THREE.Vector3(0, dist, 0.001);
+      offset = new THREE.Vector3(0, dist, dist * 0.0001);
     } else if (cameraPreset === 'side') {
       offset = new THREE.Vector3(dist, 0, 0);
     }
 
-    camera.position.copy(center).add(offset);
-    camera.lookAt(center);
-    camera.updateProjectionMatrix();
-    if (controlsRef.current) {
-      controlsRef.current.target.copy(center);
-      controlsRef.current.update();
-    }
-  }, [sceneObj, cameraPreset, presetTrigger, camera]);
+    const position = center.clone().add(offset);
+    void controls.setLookAt(position.x, position.y, position.z, center.x, center.y, center.z, true);
+  }, [sceneObj, cameraPreset, presetTrigger, aspect]);
+
+  const measure = useCallback(
+    (hit: THREE.Vector3 | { x: number; y: number; z: number }, mesh: THREE.Mesh) => {
+      const snapped = snapCadMeshPoint(mesh, hit);
+      if (!snapped) {
+        onMeasure?.('miss');
+        return;
+      }
+      if (!previous.current) {
+        previous.current = snapped;
+        setPoints([snapped]);
+        onMeasure?.('first');
+      } else {
+        setPoints([previous.current, snapped]);
+        onMeasure?.(cadPreviewDistanceMm(previous.current, snapped));
+        previous.current = null;
+      }
+    },
+    [onMeasure],
+  );
+
+  useEffect(() => {
+    if (!measuring || !measureTarget || !sceneObj || lastMeasureTarget.current === measureTarget)
+      return;
+    lastMeasureTarget.current = measureTarget;
+    const raycaster = new THREE.Raycaster();
+    camera.updateMatrixWorld();
+    raycaster.setFromCamera(
+      new THREE.Vector2(measureTarget.x * 2 - 1, 1 - measureTarget.y * 2),
+      camera as unknown as THREE.Camera,
+    );
+    const hit = raycaster
+      .intersectObject(sceneObj, true)
+      .find(({ object }) => object instanceof THREE.Mesh);
+    if (hit && hit.object instanceof THREE.Mesh) measure(hit.point, hit.object);
+    else onMeasure?.('miss');
+  }, [camera, measure, measureTarget, measuring, onMeasure, sceneObj]);
 
   const handleClick = (e: ThreeEvent<MouseEvent>) => {
     e.stopPropagation();
     const obj = e.object;
+    if (measuring) {
+      if (!(obj instanceof THREE.Mesh) || e.delta > 4) return;
+      measure(e.point, obj);
+      return;
+    }
     const rawName = obj.name || obj.parent?.name || '';
     if (!rawName || !onSelectPartFace) return;
     const { partId, faceId } = parseNodeIdentity(rawName);
     if (partId) onSelectPartFace(partId, faceId);
   };
 
+  if (loadError) throw new Error('The saved CAD model could not be decoded.');
+
   return (
     <>
-      <group ref={groupRef} onClick={handleClick} />
-      <OrbitControls ref={controlsRef} enablePan makeDefault />
+      {sceneObj && (
+        <Bvh firstHitOnly indirect>
+          <group onClick={handleClick}>
+            <primitive object={sceneObj} />
+          </group>
+        </Bvh>
+      )}
+      {measuring && points.length === 2 && (
+        <Line
+          points={points.map((point) => point.toArray())}
+          color="#e5f5a1"
+          lineWidth={2}
+          depthTest={false}
+          raycast={() => null}
+        />
+      )}
+      <CameraControls ref={controlsRef} makeDefault />
+      <GizmoHelper alignment="top-right" margin={[55, 52]}>
+        <GizmoViewport labels={['X', 'Z', '−Y']} labelColor="#172221" axisHeadScale={0.85} />
+      </GizmoHelper>
     </>
   );
+}
+
+function modelDisposer(scene: THREE.Group) {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  scene.traverse((child) => {
+    if (!(child instanceof THREE.Mesh)) return;
+    geometries.add(child.geometry as THREE.BufferGeometry);
+    for (const material of Array.isArray(child.material) ? child.material : [child.material])
+      materials.add(material);
+  });
+  return () => {
+    geometries.forEach((geometry) => geometry.dispose());
+    materials.forEach((material) => material.dispose());
+  };
 }
 
 export interface ConceptViewportProps {
@@ -224,6 +337,10 @@ export function CadViewport({
   cameraPreset = 'three_quarter',
   presetTrigger = 0,
   onSelectPartFace,
+  measuring = false,
+  measureTarget,
+  onMeasure,
+  onReady,
 }: CadViewportProps) {
   return (
     <Canvas camera={{ position: [1.5, 1.0, 1.8], fov: 42, near: 0.01, far: 1000 }} aria-hidden>
@@ -249,9 +366,13 @@ export function CadViewport({
           cameraPreset={cameraPreset}
           presetTrigger={presetTrigger}
           onSelectPartFace={onSelectPartFace}
+          measuring={measuring}
+          measureTarget={measureTarget}
+          onMeasure={onMeasure}
+          onReady={onReady}
         />
       ) : (
-        <OrbitControls enablePan makeDefault />
+        <CameraControls makeDefault />
       )}
     </Canvas>
   );

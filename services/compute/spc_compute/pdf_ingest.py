@@ -1,13 +1,23 @@
-"""PDF brand-book & elevation ingestion using PyMuPDF."""
+"""PDF brand-book & elevation ingestion using PyMuPDF and optional table extraction."""
 
 from __future__ import annotations
 
 import base64
+import logging
 import re
 from collections import Counter
+from io import BytesIO
 from typing import Any
 
 import pymupdf
+
+logger = logging.getLogger(__name__)
+
+# Keep in sync with the shared PDF table schema in packages/shared/src/assets.ts.
+MAX_TABLES_PER_PAGE = 3
+MAX_ROWS_PER_TABLE = 12
+MAX_COLUMNS_PER_ROW = 8
+MAX_CELL_CHARS = 120
 
 HEX_RE = re.compile(r"#([0-9a-fA-F]{6})\b")
 DIM_RE = re.compile(
@@ -25,6 +35,59 @@ def _rgb_tuple_to_hex(color: tuple[float, ...] | list[float] | None) -> str | No
     return f"#{round(r * 255):02x}{round(g * 255):02x}{round(b * 255):02x}"
 
 
+def _bounded_tables(raw_tables: list[list[list[str | None]]]) -> dict[str, Any]:
+    tables = []
+    truncated = len(raw_tables) > MAX_TABLES_PER_PAGE
+    for raw_rows in raw_tables[:MAX_TABLES_PER_PAGE]:
+        rows = []
+        truncated |= len(raw_rows) > MAX_ROWS_PER_TABLE
+        for raw_row in raw_rows[:MAX_ROWS_PER_TABLE]:
+            row = []
+            truncated |= len(raw_row) > MAX_COLUMNS_PER_ROW
+            for value in raw_row[:MAX_COLUMNS_PER_ROW]:
+                # Replace NUL and unmapped surrogate code points, which can't be stored in JSONB.
+                cell = re.sub(r"[\x00\ud800-\udfff]", "�", value or "")
+                cell = " ".join(cell.split())
+                if len(cell) > MAX_CELL_CHARS:
+                    truncated = True
+                    cell = cell[: MAX_CELL_CHARS - 1] + "…"
+                row.append(cell or None)
+            if row:
+                rows.append(row)
+        if any(cell is not None for row in rows for cell in row):
+            tables.append({"rows": rows})
+    return {"status": "complete", "tables": tables, "truncated": truncated}
+
+
+def _extract_selected_tables(
+    pdf_bytes: bytes, page_numbers: list[int]
+) -> dict[int, dict[str, Any]]:
+    results: dict[int, dict[str, Any]] = {
+        number: {"status": "unavailable"} for number in page_numbers
+    }
+    try:
+        # Leave preview-only requests on the PyMuPDF hot path.
+        import pdfplumber
+
+        with pdfplumber.open(BytesIO(pdf_bytes), pages=page_numbers) as pdf:
+            for page in pdf.pages:
+                try:
+                    results[page.page_number] = _bounded_tables(page.extract_tables())
+                except Exception as exc:
+                    logger.warning(
+                        "PDF table extraction failed on page %s (%s)",
+                        page.page_number,
+                        type(exc).__name__,
+                    )
+                finally:
+                    page.close()
+    except Exception as exc:
+        logger.warning(
+            "PDF table extraction could not read selected pages (%s)", type(exc).__name__
+        )
+    return results
+
+
 def inspect_and_extract_pdf(
     pdf_bytes: bytes,
     selected_pages: list[int] | None = None,
@@ -34,7 +97,8 @@ def inspect_and_extract_pdf(
 ) -> dict[str, Any]:
     """
     Opens a PDF from bytes, renders page thumbnails, and extracts text, fonts,
-    vector/text color swatches, dimensions, and embedded images.
+    vector/text color swatches, dimensions, and embedded images. Extracts table
+    rows only when the caller supplied an explicit, nonempty page selection.
     """
     if not pdf_bytes:
         raise ValueError("PDF payload is empty")
@@ -149,6 +213,11 @@ def inspect_and_extract_pdf(
                     "embeddedImages": embedded_images,
                 }
             )
+
+        if selected_pages:
+            table_results = _extract_selected_tables(pdf_bytes, target_pages)
+            for summary in pages_out:
+                summary["tableExtraction"] = table_results[summary["pageNumber"]]
 
         ranked_global_colors = [
             c

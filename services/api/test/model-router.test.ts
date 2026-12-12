@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   MissingApiKeyError,
   ModelProviderError,
@@ -86,6 +86,8 @@ describe('ModelRouter & Providers', () => {
     ).rejects.toBeInstanceOf(MissingApiKeyError);
     await expect(openai.generate(request)).rejects.toBeInstanceOf(MissingApiKeyError);
     await expect(anthropic.generate(request)).rejects.toBeInstanceOf(MissingApiKeyError);
+    await expect(gemini.generateImage({ prompt: 'x' })).rejects.toBeInstanceOf(MissingApiKeyError);
+    await expect(openai.generateImage({ prompt: 'x' })).rejects.toBeInstanceOf(MissingApiKeyError);
   });
 
   it('executes real HTTP formatting for Gemini, GPT-6.2 Astra, and Claude Opus 5.5 via injected fetch', async () => {
@@ -124,7 +126,6 @@ describe('ModelRouter & Providers', () => {
         if (isImage) {
           return new Response(
             JSON.stringify({ data: [{ b64_json: 'BAUG', revised_prompt: 'clean sign' }] }),
-            { status: 200 },
           );
         }
         const body = JSON.parse(String(init?.body));
@@ -167,6 +168,11 @@ describe('ModelRouter & Providers', () => {
     const reasonRes = await router.generate({ task: 'constraint-reasoning', prompt: 'dfm' });
     expect(reasonRes.provider).toBe('anthropic');
     expect(reasonRes.text).toBe('claude-opus-ok');
+    expect(await openai.generate(request)).toMatchObject({
+      model: 'gpt-6.2-astra',
+      text: 'gpt-astra-ok',
+      usage: { inputTokens: 10, outputTokens: 5 },
+    });
 
     const imgRes = await router.generateImage({
       prompt: 'halo sign on concrete',
@@ -182,26 +188,198 @@ describe('ModelRouter & Providers', () => {
     });
     expect(openaiImg.provider).toBe('openai');
     expect(openaiImg.imageBase64).toBe('BAUG');
-    expect(calls.length).toBe(4);
+    expect(calls.length).toBe(5);
+  });
+
+  it('uses the Gemini image model override and sends labeled references and mask inline', async () => {
+    const fetchFn = vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url)).toBe(
+        'https://generativelanguage.googleapis.com/v1beta/models/custom-gemini-image:generateContent',
+      );
+      expect(new Headers(init?.headers).get('x-goog-api-key')).toBe('g-key');
+      expect(JSON.parse(String(init?.body))).toEqual({
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: 'sign\n\nNegative constraints: reflections' },
+              { text: 'Reference image (site_photo: lobby):' },
+              { inlineData: { mimeType: 'image/jpeg', data: 'AQID' } },
+              { text: 'Reference image (site_mask):' },
+              { inlineData: { mimeType: 'image/png', data: 'BAUG' } },
+            ],
+          },
+        ],
+        generationConfig: {
+          responseModalities: ['IMAGE', 'TEXT'],
+          imageConfig: { aspectRatio: '4:3' },
+        },
+      });
+      return Response.json({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { text: 'rendered sign' },
+                { inlineData: { mimeType: 'image/webp', data: 'BwgJ' } },
+              ],
+            },
+          },
+        ],
+      });
+    });
+    const provider = new GeminiProvider('g-key', { imageModel: 'custom-gemini-image', fetchFn });
+    await expect(
+      provider.generateImage({
+        prompt: 'sign',
+        negativePrompt: 'reflections',
+        aspectRatio: '4:3',
+        references: [
+          { role: 'site_photo', label: 'lobby', mimeType: 'image/jpeg', base64: 'AQID' },
+          { role: 'site_mask', mimeType: 'image/png', base64: 'BAUG' },
+        ],
+      }),
+    ).resolves.toEqual({
+      provider: 'gemini',
+      model: 'custom-gemini-image',
+      imageBase64: 'BwgJ',
+      mimeType: 'image/webp',
+      revisedPrompt: 'rendered sign',
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+  });
+
+  it('uploads OpenAI references in image[] order with a separate site mask', async () => {
+    const fetchFn = vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url).startsWith('data:')) return new Response();
+      expect(String(url)).toBe('https://api.openai.com/v1/images/edits');
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer o-key');
+      const form = await new Request(url, init).formData();
+      expect(form.get('model')).toBe('custom-openai-image');
+      expect(String(form.get('prompt')).replaceAll('\r\n', '\n')).toBe(
+        'sign\n\nAvoid: reflections',
+      );
+      expect(form.get('size')).toBe('1024x1536');
+      const files = form.getAll('image[]');
+      expect(files).toHaveLength(2);
+      const [site, brand] = files as File[];
+      expect(site).toMatchObject({ name: 'ref-0.jpg', type: 'image/jpeg' });
+      expect(Buffer.from(await site!.arrayBuffer()).toString('base64')).toBe('AQID');
+      expect(brand).toMatchObject({ name: 'ref-1.png', type: 'image/png' });
+      expect(Buffer.from(await brand!.arrayBuffer()).toString('base64')).toBe('BwgJ');
+      const mask = form.get('mask') as File;
+      expect(mask).toMatchObject({ name: 'mask.png', type: 'image/png' });
+      expect(Buffer.from(await mask.arrayBuffer()).toString('base64')).toBe('BAUG');
+      return Response.json({ data: [{ b64_json: 'CgsM', revised_prompt: 'clean sign' }] });
+    });
+    const provider = new OpenAiProvider('o-key', { imageModel: 'custom-openai-image', fetchFn });
+    await expect(
+      provider.generateImage({
+        prompt: 'sign',
+        negativePrompt: 'reflections',
+        aspectRatio: '9:16',
+        references: [
+          { role: 'site_photo', mimeType: 'image/jpeg', base64: 'AQID' },
+          { role: 'site_mask', mimeType: 'image/png', base64: 'BAUG' },
+          { role: 'brand_logo', mimeType: 'image/png', base64: 'BwgJ' },
+        ],
+      }),
+    ).resolves.toEqual({
+      provider: 'openai',
+      model: 'custom-openai-image',
+      imageBase64: 'CgsM',
+      mimeType: 'image/png',
+      revisedPrompt: 'clean sign',
+    });
+    expect(fetchFn.mock.calls.filter(([url]) => String(url).startsWith('https:'))).toHaveLength(1);
+  });
+
+  it('keeps the OpenAI generation size and downloads URL-only images without API credentials', async () => {
+    const imageUrl = 'https://images.example/generated.png';
+    const fetchFn = vi
+      .fn<typeof fetch>()
+      .mockImplementationOnce(async (url, init) => {
+        expect(String(url)).toBe('https://api.openai.com/v1/images/generations');
+        expect(JSON.parse(String(init?.body))).toEqual({
+          model: 'gpt-image-1',
+          prompt: 'sign',
+          size: '1536x1024',
+          n: 1,
+        });
+        return Response.json({ data: [{ url: imageUrl }] });
+      })
+      .mockResolvedValueOnce(new Response(Uint8Array.of(1, 2, 3)));
+    const provider = new OpenAiProvider('o-key', { fetchFn });
+    await expect(
+      provider.generateImage({ prompt: 'sign', aspectRatio: '16:9' }),
+    ).resolves.toMatchObject({
+      imageBase64: 'AQID',
+      mimeType: 'image/png',
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(fetchFn).toHaveBeenNthCalledWith(2, imageUrl);
+  });
+
+  it('keeps missing image payloads and download failures as provider errors', async () => {
+    const gemini = new GeminiProvider('g-key', {
+      fetchFn: async () =>
+        Response.json({
+          candidates: [{ content: { parts: [{ text: 'no image' }] } }],
+        }),
+    });
+    const fetchFn = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ data: [] }))
+      .mockResolvedValueOnce(
+        Response.json({ data: [{ url: 'https://images.example/expired.png' }] }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    const openai = new OpenAiProvider('o-key', { fetchFn });
+
+    await expect(gemini.generateImage({ prompt: 'sign' })).rejects.toThrow(
+      new ModelProviderError('gemini', 'Gemini did not return image bytes in response'),
+    );
+    await expect(openai.generateImage({ prompt: 'sign' })).rejects.toThrow(
+      new ModelProviderError('openai', 'OpenAI image endpoint returned no image payload'),
+    );
+    await expect(openai.generateImage({ prompt: 'sign' })).rejects.toThrow(
+      new ModelProviderError('openai', 'Failed to download generated image URL'),
+    );
   });
 
   it('wraps upstream HTTP failures as ModelProviderError and falls back across image providers', async () => {
+    const geminiFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({ error: { message: 'quota exceeded' } }, { status: 429 }),
+    );
     const failingGemini = new GeminiProvider('g-key', {
-      fetchFn: async () =>
-        new Response(JSON.stringify({ error: { message: 'quota exceeded' } }), { status: 429 }),
+      fetchFn: geminiFetch,
     });
-    await expect(
-      failingGemini.generateImage({ prompt: 'sign', references: [] }),
-    ).rejects.toBeInstanceOf(ModelProviderError);
+    const openAiFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({ error: { message: 'rate limited' } }, { status: 429 }),
+    );
+    const failingOpenAi = new OpenAiProvider('o-key', { fetchFn: openAiFetch });
+    await expect(failingGemini.generateImage({ prompt: 'sign' })).rejects.toMatchObject({
+      name: 'ModelProviderError',
+      provider: 'gemini',
+      message: 'quota exceeded',
+      statusCode: 429,
+    });
+    await expect(failingOpenAi.generateImage({ prompt: 'sign' })).rejects.toMatchObject({
+      name: 'ModelProviderError',
+      provider: 'openai',
+      message: 'rate limited',
+      statusCode: 429,
+    });
+    expect(openAiFetch).toHaveBeenCalledTimes(1);
 
     const workingOpenAi = new OpenAiProvider('o-key', {
-      fetchFn: async () =>
-        new Response(JSON.stringify({ data: [{ b64_json: 'QkFS' }] }), { status: 200 }),
+      fetchFn: async () => Response.json({ data: [{ b64_json: 'QkFS' }] }),
     });
     const router = new ModelRouter([failingGemini, workingOpenAi]);
     const res = await router.generateImage({ prompt: 'sign', references: [] });
     expect(res.provider).toBe('openai');
     expect(res.imageBase64).toBe('QkFS');
+    expect(geminiFetch).toHaveBeenCalledTimes(2);
   });
 
   it('exposes the planned model lineup including image capabilities and envVar names', () => {
