@@ -7,13 +7,28 @@ from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 import ezdxf
-import pymupdf
+import pdfplumber
+import pypdfium2
 import pytest
+from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
 from reportlab.lib.units import mm
 
 from spc_compute import sheet_exporter
 from spc_compute.samples import generate_sample_step
 from spc_compute.sheet_exporter import generate_orthographic_sheet
+
+
+OUTLINE_COLOR = (15 / 255, 23 / 255, 42 / 255)
+HIDDEN_COLOR = (156 / 255, 163 / 255, 175 / 255)
+
+
+def _pdf_strokes(page):
+    return [
+        path
+        for kind in ("line", "rect", "curve")
+        for path in page.objects.get(kind, [])
+        if path["stroke"]
+    ]
 
 
 def test_dxf_export_true_one_to_one_scale_and_layers(tmp_path: Path) -> None:
@@ -181,23 +196,37 @@ def test_plot_artifacts_share_page_geometry_and_labels(
     assert max(xs) - min(xs) == pytest.approx(600 / wanted_scale, abs=0.01)
     assert max(ys) - min(ys) == pytest.approx(220 / wanted_scale, abs=0.01)
 
-    with pymupdf.open(pdf_path) as pdf:
+    with pypdfium2.PdfDocument(pdf_path) as pdf:
+        assert len(pdf) == 1
         page = pdf[0]
-        assert (page.rect.width, page.rect.height) == pytest.approx((w * mm, h * mm), abs=0.005)
-        assert not page.get_images()
-        pdf_text = page.get_text()
-        assert all(label in pdf_text for label in labels | {f"SCALE: {ratio}", "REV: D3"})
-        assert ("3200 mm" in pdf_text) == (purpose == "permit")
-        # The front is the first group of dark outlines. Its plot location matches SVG.
-        outlines = [
-            item["rect"] for item in page.get_drawings()
-            if item["color"] == pytest.approx((15 / 255, 23 / 255, 42 / 255), abs=1e-6)
-            and item["width"] == pytest.approx(0.35 * mm)
-        ]
-        assert len(outlines) >= len(front_polylines)
-        for rect, points in zip(outlines, front_polylines):
-            px, py = zip(*points)
-            assert tuple(rect) == pytest.approx((min(px) * mm, min(py) * mm, max(px) * mm, max(py) * mm), abs=0.01)
+        assert page.get_size() == pytest.approx((w * mm, h * mm), abs=0.005)
+        assert not list(page.get_objects(filter=[FPDF_PAGEOBJ_IMAGE]))
+        pdf_text = page.get_textpage().get_text_bounded()
+    for label in labels | {f"SCALE: {ratio}", "REV: D3"}:
+        assert label in pdf_text
+    assert ("3200 mm" in pdf_text) == (purpose == "permit")
+
+    # pdfplumber gives unpadded path bounds in points from the top left, like
+    # the SVG after unit conversion. It groups straight and curved paths by
+    # type, so identify the front outlines by their plotted footprint.
+    with pdfplumber.open(pdf_path) as pdf:
+        strokes = _pdf_strokes(pdf.pages[0])
+    assert any(path["stroking_color"] == pytest.approx(HIDDEN_COLOR, abs=1e-6) for path in strokes)
+    tolerance = 0.01  # pt
+    left, top, right, bottom = (edge * mm for edge in (min(xs), min(ys), max(xs), max(ys)))
+    front_outlines = [
+        (path["x0"], path["top"], path["x1"], path["bottom"])
+        for path in strokes
+        if path["stroking_color"] == pytest.approx(OUTLINE_COLOR, abs=1e-6)
+        and path["linewidth"] == pytest.approx(0.35 * mm)
+        and left - tolerance <= path["x0"] <= path["x1"] <= right + tolerance
+        and top - tolerance <= path["top"] <= path["bottom"] <= bottom + tolerance
+    ]
+    assert len(front_outlines) == len(front_polylines)
+    for points in front_polylines:
+        px, py = zip(*points)
+        expected = (min(px) * mm, min(py) * mm, max(px) * mm, max(py) * mm)
+        assert sum(bounds == pytest.approx(expected, abs=tolerance) for bounds in front_outlines) == 1
 
 
 def test_plot_omits_disabled_hidden_and_isometric_layers(tmp_path: Path) -> None:
@@ -209,8 +238,12 @@ def test_plot_omits_disabled_hidden_and_isometric_layers(tmp_path: Path) -> None
     assert "iso" not in meta["views"]
     assert "ISOMETRIC" not in meta["svgPreview"]
     assert "#9ca3af" not in meta["svgPreview"]
-    with pymupdf.open(pdf_path) as pdf:
-        page = pdf[0]
-        assert "ISOMETRIC" not in page.get_text()
-        hidden_color = pytest.approx((156 / 255, 163 / 255, 175 / 255), abs=1e-6)
-        assert all(item["color"] != hidden_color for item in page.get_drawings())
+    with pypdfium2.PdfDocument(pdf_path) as pdf:
+        pdf_text = pdf[0].get_textpage().get_text_bounded()
+    assert "FRONT ELEVATION" in pdf_text
+    assert "ISOMETRIC" not in pdf_text
+    with pdfplumber.open(pdf_path) as pdf:
+        strokes = _pdf_strokes(pdf.pages[0])
+        assert strokes
+        hidden_color = pytest.approx(HIDDEN_COLOR, abs=1e-6)
+        assert all(path["stroking_color"] != hidden_color for path in strokes)

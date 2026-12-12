@@ -1,17 +1,27 @@
-"""PDF brand-book & elevation ingestion using PyMuPDF and optional table extraction."""
+"""PDFium previews and text for brand books, with optional selected-page tables."""
 
 from __future__ import annotations
 
 import base64
+import ctypes
 import logging
+import math
 import re
 from collections import Counter
+from contextlib import closing
 from io import BytesIO
+from threading import Lock
 from typing import Any
 
-import pymupdf
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_raw
 
 logger = logging.getLogger(__name__)
+
+# PDFium does not support concurrent calls, even on different documents.
+_PDFIUM_LOCK = Lock()
+MAX_EMBEDDED_IMAGE_PIXELS = 12_000_000
+MAX_EMBEDDED_IMAGE_BYTES = 2_000_000
 
 # Keep in sync with the shared PDF table schema in packages/shared/src/assets.ts.
 MAX_TABLES_PER_PAGE = 3
@@ -26,13 +36,105 @@ DIM_RE = re.compile(
 )
 
 
-def _rgb_tuple_to_hex(color: tuple[float, ...] | list[float] | None) -> str | None:
-    if not color or len(color) < 3:
+def _encoded_png(bitmap: pdfium.PdfBitmap) -> BytesIO:
+    buf = BytesIO()
+    with bitmap.to_pil() as image:
+        image.save(buf, format="PNG")
+    return buf
+
+
+def _vector_swatches(obj: pdfium.PdfObject) -> list[str]:
+    fill = ctypes.c_int()
+    stroke = pdfium_raw.FPDF_BOOL()
+    if not pdfium_raw.FPDFPath_GetDrawMode(obj, ctypes.byref(fill), ctypes.byref(stroke)):
+        return []
+    colors = []
+    channels = [ctypes.c_uint() for _ in range(4)]
+    for enabled, get_color in (
+        (fill.value != pdfium_raw.FPDF_FILLMODE_NONE, pdfium_raw.FPDFPageObj_GetFillColor),
+        (stroke.value, pdfium_raw.FPDFPageObj_GetStrokeColor),
+    ):
+        if enabled and get_color(obj, *(ctypes.byref(c) for c in channels)) and channels[3].value:
+            colors.append("#" + "".join(f"{c.value:02x}" for c in channels[:3]))
+    return colors
+
+
+def _extract_image(obj: pdfium.PdfImage) -> dict[str, Any] | None:
+    try:
+        width, height = obj.get_px_size()
+        if not (width and height) or width * height > MAX_EMBEDDED_IMAGE_PIXELS:
+            return None
+        with closing(obj.get_bitmap()) as bitmap:
+            buf = _encoded_png(bitmap)
+            if buf.tell() > MAX_EMBEDDED_IMAGE_BYTES:
+                return None
+            return {
+                "ext": "png",
+                "mimeType": "image/png",
+                "width": bitmap.width,
+                "height": bitmap.height,
+                "base64": base64.b64encode(buf.getbuffer()).decode("ascii"),
+            }
+    except (OSError, RuntimeError, ValueError):
+        # An unsupported embedded image should not discard the page preview.
         return None
-    r, g, b = color[0], color[1], color[2]
-    if not (0.0 <= r <= 1.0 and 0.0 <= g <= 1.0 and 0.0 <= b <= 1.0):
-        return None
-    return f"#{round(r * 255):02x}{round(g * 255):02x}{round(b * 255):02x}"
+
+
+def _inspect_page(
+    page: pdfium.PdfPage, thumbnail_max_dim: int, extract_embedded_images: bool
+) -> tuple[dict[str, Any], str, Counter[str], list[str]]:
+    width, height = page.get_size()
+    if not all(math.isfinite(side) and side > 0 for side in (width, height)):
+        raise ValueError("Invalid PDF page dimensions")
+    scale = min(2, math.nextafter(thumbnail_max_dim / max(width, height), 0.0))
+    with closing(page.render(scale=scale)) as bitmap:
+        thumbnail = base64.b64encode(_encoded_png(bitmap).getbuffer()).decode("ascii")
+    with closing(page.get_textpage()) as text_page:
+        text = text_page.get_text_bounded(errors="replace").replace("\r\n", "\n").replace("\x00", "�").strip()
+
+    fonts: list[str] = []
+    colors: Counter[str] = Counter()
+    for match in HEX_RE.findall(text):
+        colors[f"#{match.lower()}"] += 2
+    image_count = 0
+    images: list[dict[str, Any]] = []
+    for obj in page.get_objects(filter=[
+        pdfium_raw.FPDF_PAGEOBJ_TEXT, pdfium_raw.FPDF_PAGEOBJ_PATH, pdfium_raw.FPDF_PAGEOBJ_IMAGE,
+    ]):
+        if isinstance(obj, pdfium.PdfTextObj):
+            try:
+                with closing(obj.get_font()) as font:
+                    name = font.get_base_name().split("+")[-1].strip()
+                if name and name not in fonts:
+                    fonts.append(name)
+            except pdfium.PdfiumError:
+                continue
+        elif isinstance(obj, pdfium.PdfImage):
+            image_count += 1
+            if extract_embedded_images and image_count <= 4:
+                image = _extract_image(obj)
+                if image and image not in images:
+                    images.append(image)
+        else:
+            colors.update(_vector_swatches(obj))
+
+    return {
+        "widthPt": round(width, 2),
+        "heightPt": round(height, 2),
+        "thumbnailBase64": thumbnail,
+        "textPreview": " ".join(text.split())[:400],
+        "fullText": text[:4000],
+        "extractedColorsHex": _rank_swatches(colors, 12),
+        "fonts": fonts[:12],
+        "imageCount": image_count,
+        "embeddedImages": images,
+    }, text, colors, fonts
+
+
+def _rank_swatches(colors: Counter[str], limit: int) -> list[str]:
+    ranked = [color for color, _ in colors.most_common()]
+    non_neutral = [color for color in ranked if color not in ("#ffffff", "#000000")]
+    return (non_neutral or ranked)[:limit]
 
 
 def _bounded_tables(raw_tables: list[list[list[str | None]]]) -> dict[str, Any]:
@@ -66,7 +168,7 @@ def _extract_selected_tables(
         number: {"status": "unavailable"} for number in page_numbers
     }
     try:
-        # Leave preview-only requests on the PyMuPDF hot path.
+        # Leave preview-only requests on the PDFium path.
         import pdfplumber
 
         with pdfplumber.open(BytesIO(pdf_bytes), pages=page_numbers) as pdf:
@@ -103,9 +205,8 @@ def inspect_and_extract_pdf(
     if not pdf_bytes:
         raise ValueError("PDF payload is empty")
 
-    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    try:
-        page_count = doc.page_count
+    with _PDFIUM_LOCK, pdfium.PdfDocument(pdf_bytes) as doc:
+        page_count = len(doc)
         if page_count == 0:
             raise ValueError("PDF contains zero pages")
 
@@ -125,119 +226,33 @@ def inspect_and_extract_pdf(
         combined_text_parts: list[str] = []
 
         for page_num in target_pages:
-            page = doc.load_page(page_num - 1)
-            rect = page.rect
-            max_side = max(rect.width, rect.height, 1.0)
-            scale = min(2.0, max(0.5, thumbnail_max_dim / max_side))
-            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-            thumb_b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
-
-            text = page.get_text("text") or ""
-            cleaned_text = re.sub(r"\s+", " ", text).strip()
-            combined_text_parts.append(f"[Page {page_num}] {text.strip()}")
-
-            # Fonts
-            page_fonts: list[str] = []
-            for font_info in page.get_fonts():
-                raw_name = str(font_info[3] or "")
-                clean_name = raw_name.split("+")[-1].strip()
-                if clean_name and clean_name not in page_fonts:
-                    page_fonts.append(clean_name)
-                    global_fonts.add(clean_name)
-
-            # Color swatches from text hex literals + vector drawings
-            color_counts: Counter[str] = Counter()
-            for m in HEX_RE.findall(text):
-                hx = f"#{m.lower()}"
-                color_counts[hx] += 2
-                global_colors[hx] += 2
-
-            for drawing in page.get_drawings():
-                for key in ("fill", "color"):
-                    hx = _rgb_tuple_to_hex(drawing.get(key))
-                    if hx:
-                        color_counts[hx] += 1
-                        global_colors[hx] += 1
-
-            # Rank non-trivial swatches first, keeping pure black/white last if others exist
-            ordered_colors = [
-                c
-                for c, _ in color_counts.most_common()
-                if c not in ("#ffffff", "#000000")
-            ]
-            if not ordered_colors:
-                ordered_colors = [c for c, _ in color_counts.most_common()]
-
+            with closing(doc[page_num - 1]) as page:
+                details, text, colors, fonts = _inspect_page(
+                    page, thumbnail_max_dim, extract_embedded_images
+                )
+            pages_out.append({"pageNumber": page_num, **details})
+            global_colors.update(colors)
+            global_fonts.update(fonts)
+            combined_text_parts.append(f"[Page {page_num}] {text}")
             for dim_match in DIM_RE.findall(text):
                 d = dim_match.strip()
                 if d not in global_dims:
                     global_dims.append(d)
 
-            images = page.get_images(full=True)
-            embedded_images: list[dict[str, Any]] = []
-            if extract_embedded_images:
-                seen_xrefs: set[int] = set()
-                for img in images[:4]:
-                    xref = int(img[0])
-                    if xref in seen_xrefs:
-                        continue
-                    seen_xrefs.add(xref)
-                    try:
-                        extracted = doc.extract_image(xref)
-                        img_bytes = extracted.get("image")
-                        ext = extracted.get("ext", "png")
-                        if img_bytes and len(img_bytes) <= 2_000_000:
-                            embedded_images.append(
-                                {
-                                    "ext": ext,
-                                    "mimeType": f"image/{'jpeg' if ext == 'jpg' else ext}",
-                                    "width": int(extracted.get("width", 0)),
-                                    "height": int(extracted.get("height", 0)),
-                                    "base64": base64.b64encode(img_bytes).decode("ascii"),
-                                }
-                            )
-                    except Exception:
-                        continue
+    if selected_pages:
+        table_results = _extract_selected_tables(pdf_bytes, target_pages)
+        for summary in pages_out:
+            summary["tableExtraction"] = table_results[summary["pageNumber"]]
 
-            pages_out.append(
-                {
-                    "pageNumber": page_num,
-                    "widthPt": round(float(rect.width), 2),
-                    "heightPt": round(float(rect.height), 2),
-                    "thumbnailBase64": thumb_b64,
-                    "textPreview": cleaned_text[:400],
-                    "fullText": text.strip()[:4000],
-                    "extractedColorsHex": ordered_colors[:12],
-                    "fonts": page_fonts[:12],
-                    "imageCount": len(images),
-                    "embeddedImages": embedded_images,
-                }
-            )
-
-        if selected_pages:
-            table_results = _extract_selected_tables(pdf_bytes, target_pages)
-            for summary in pages_out:
-                summary["tableExtraction"] = table_results[summary["pageNumber"]]
-
-        ranked_global_colors = [
-            c
-            for c, _ in global_colors.most_common()
-            if c not in ("#ffffff", "#000000")
-        ]
-        if not ranked_global_colors:
-            ranked_global_colors = [c for c, _ in global_colors.most_common()]
-
-        return {
-            "workerEngine": f"pymupdf-{pymupdf.__version__}",
-            "pageCount": page_count,
-            "selectedPages": target_pages,
-            "pages": pages_out,
-            "summary": {
-                "colorsHex": ranked_global_colors[:16],
-                "fonts": sorted(global_fonts)[:20],
-                "dimensionsMentioned": global_dims[:20],
-                "combinedText": "\n\n".join(combined_text_parts)[:12000],
-            },
-        }
-    finally:
-        doc.close()
+    return {
+        "workerEngine": f"pypdfium2-{pdfium.PYPDFIUM_INFO}",
+        "pageCount": page_count,
+        "selectedPages": target_pages,
+        "pages": pages_out,
+        "summary": {
+            "colorsHex": _rank_swatches(global_colors, 16),
+            "fonts": sorted(global_fonts)[:20],
+            "dimensionsMentioned": global_dims[:20],
+            "combinedText": "\n\n".join(combined_text_parts)[:12000],
+        },
+    }

@@ -369,7 +369,7 @@ export function registerAssetRoutes(app: FastifyInstance, ctx: AppContext) {
     },
   );
 
-  // PDF brand-book ingestion: PyMuPDF previews and selected-page tables, with optional model synthesis.
+  // PDF brand-book ingestion: PDFium previews and selected-page tables, with optional model synthesis.
   app.post<{ Params: { id: string; assetId: string } }>(
     '/projects/:id/assets/:assetId/ingest-pdf',
     { preHandler: ctx.requirePermission('assets:write') },

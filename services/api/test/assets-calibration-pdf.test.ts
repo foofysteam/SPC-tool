@@ -13,7 +13,12 @@ afterEach(async () => {
 });
 
 const pythonBin = process.env.PYTHON_BIN ?? 'python3';
-const hasPdfRuntime = spawnSync(pythonBin, ['-c', 'import pymupdf, pdfplumber']).status === 0;
+const hasPdfRuntime = spawnSync(pythonBin, ['-c', 'import pypdfium2, pdfplumber']).status === 0;
+const httpWorkerUrl = process.env.SPC_CAD_TEST_WORKER_URL;
+const pdfTransports = [
+  { transport: 'CLI', enabled: hasPdfRuntime, workerUrl: '' },
+  { transport: 'HTTP', enabled: Boolean(httpWorkerUrl), workerUrl: httpWorkerUrl ?? '' },
+];
 
 describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () => {
   it('supports 2-step signed upload, private download URLs, and enforces tenant isolation', async () => {
@@ -279,100 +284,105 @@ describe('Private Assets, Signed URLs, 2-Point Calibration & PDF Ingestion', () 
     expect(dxfDownload.body).toContain('NOT FOR FABRICATION');
   });
 
-  it.skipIf(!hasPdfRuntime)(
-    'extracts thumbnails, colors, dimensions, and selected-page tables after upload',
-    async () => {
-      const pdfB64 = pdfFixture(true).toString('base64');
-      env = await createTestEnv({ PYTHON_BIN: pythonBin });
-      const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
-        name: 'PDF Org',
-        kind: 'client',
-      });
-      const proj = await env.api(env.adminToken, 'POST', '/v1/admin/projects', {
-        name: 'Brand Rollout',
-        orgId: org.json.org.id,
-      });
-      const designer = await env.createActiveUser({
-        email: 'pdf@spc.test',
-        role: 'designer',
-      });
+  describe.each(pdfTransports)('PDF via $transport', ({ enabled, workerUrl }) => {
+    it.skipIf(!enabled)(
+      'extracts thumbnails, colors, dimensions, and selected-page tables after upload',
+      async () => {
+        const pdfB64 = pdfFixture(true).toString('base64');
+        env = await createTestEnv({ PYTHON_BIN: pythonBin, COMPUTE_WORKER_URL: workerUrl });
+        const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
+          name: 'PDF Org',
+          kind: 'client',
+        });
+        const proj = await env.api(env.adminToken, 'POST', '/v1/admin/projects', {
+          name: 'Brand Rollout',
+          orgId: org.json.org.id,
+        });
+        const designer = await env.createActiveUser({
+          email: 'pdf@spc.test',
+          role: 'designer',
+        });
 
-      const pdfAsset = await env.api(
-        designer.tokens.accessToken,
-        'POST',
-        `/v1/projects/${proj.json.project.id}/assets`,
-        {
-          kind: 'brand_pdf',
-          filename: 'brand-guidelines.pdf',
-          mimeType: 'application/pdf',
-          dataBase64: pdfB64,
-        },
-      );
-      expect(pdfAsset.status).toBe(201);
-      expect(pdfAsset.json.asset.metadata?.pdf).toBeUndefined();
+        const pdfAsset = await env.api(
+          designer.tokens.accessToken,
+          'POST',
+          `/v1/projects/${proj.json.project.id}/assets`,
+          {
+            kind: 'brand_pdf',
+            filename: 'brand-guidelines.pdf',
+            mimeType: 'application/pdf',
+            dataBase64: pdfB64,
+          },
+        );
+        expect(pdfAsset.status).toBe(201);
+        expect(pdfAsset.json.asset.metadata?.pdf).toBeUndefined();
 
-      const ingestRes = await env.api(
-        designer.tokens.accessToken,
-        'POST',
-        `/v1/projects/${proj.json.project.id}/assets/${pdfAsset.json.asset.id}/ingest-pdf`,
-        { selectedPages: [1], synthesizeBrief: true },
-      );
-      expect(ingestRes.status).toBe(200);
-      expect(ingestRes.json.pdf.pageCount).toBe(1);
-      expect(ingestRes.json.pdf.pages[0].thumbnailUrl).toContain('/v1/assets/signed/');
-      expect(ingestRes.json.pdf.brief.colorsHex.some((c: string) => c.startsWith('#'))).toBe(true);
-      expect(
-        ingestRes.json.pdf.brief.dimensionsMentioned.some((d: string) => d.includes('2400mm')),
-      ).toBe(true);
-      // Since no model keys are set in test env, brief synthesis records graceful warning instead of crashing
-      expect(ingestRes.json.pdf.brief.warning).toMatch(
-        /synthesis is unavailable.*extracted PDF pages are still available/i,
-      );
-      const extractedPage = {
-        pageNumber: 1,
-        tableExtraction: {
-          status: 'complete',
-          tables: [
-            {
-              rows: [
-                ['Element', 'Finish'],
-                ['Halo sign', 'Satin brass'],
-              ],
-            },
-          ],
-          truncated: false,
-        },
-      };
-      expect(ingestRes.json.pdf.pages[0]).toMatchObject(extractedPage);
-      const list = await env.api(
-        designer.tokens.accessToken,
-        'GET',
-        `/v1/projects/${proj.json.project.id}/assets`,
-      );
-      expect(
-        list.json.assets.find((a: { kind: string }) => a.kind === 'pdf_page_preview'),
-      ).toMatchObject({ mimeType: 'image/png', widthPx: 720, heightPx: 540 });
-      expect(
-        list.json.assets.find((a: { kind: string }) => a.kind === 'brand_pdf').metadata.pdf
-          .pages[0],
-      ).toMatchObject(extractedPage);
+        const ingestRes = await env.api(
+          designer.tokens.accessToken,
+          'POST',
+          `/v1/projects/${proj.json.project.id}/assets/${pdfAsset.json.asset.id}/ingest-pdf`,
+          { selectedPages: [1], synthesizeBrief: true },
+        );
+        expect(ingestRes.status).toBe(200);
+        expect(ingestRes.json.pdf.workerEngine).toMatch(/^pypdfium2-/);
+        expect(ingestRes.json.pdf.pageCount).toBe(1);
+        expect(ingestRes.json.pdf.pages[0].thumbnailUrl).toContain('/v1/assets/signed/');
+        expect(ingestRes.json.pdf.brief.colorsHex.some((c: string) => c.startsWith('#'))).toBe(
+          true,
+        );
+        expect(
+          ingestRes.json.pdf.brief.dimensionsMentioned.some((d: string) => d.includes('2400mm')),
+        ).toBe(true);
+        // Since no model keys are set in test env, brief synthesis records graceful warning instead of crashing
+        expect(ingestRes.json.pdf.brief.warning).toMatch(
+          /synthesis is unavailable.*extracted PDF pages are still available/i,
+        );
+        const extractedPage = {
+          pageNumber: 1,
+          tableExtraction: {
+            status: 'complete',
+            tables: [
+              {
+                rows: [
+                  ['Element', 'Finish'],
+                  ['Halo sign', 'Satin brass'],
+                ],
+              },
+            ],
+            truncated: false,
+          },
+        };
+        expect(ingestRes.json.pdf.pages[0]).toMatchObject(extractedPage);
+        const list = await env.api(
+          designer.tokens.accessToken,
+          'GET',
+          `/v1/projects/${proj.json.project.id}/assets`,
+        );
+        expect(
+          list.json.assets.find((a: { kind: string }) => a.kind === 'pdf_page_preview'),
+        ).toMatchObject({ mimeType: 'image/png', widthPx: 720, heightPx: 540 });
+        expect(
+          list.json.assets.find((a: { kind: string }) => a.kind === 'brand_pdf').metadata.pdf
+            .pages[0],
+        ).toMatchObject(extractedPage);
 
-      const invalidPage = await env.api(
-        designer.tokens.accessToken,
-        'POST',
-        `/v1/projects/${proj.json.project.id}/assets/${pdfAsset.json.asset.id}/ingest-pdf`,
-        { selectedPages: [1, 2], synthesizeBrief: false },
-      );
-      expect(invalidPage.status).toBe(422);
-      expect(invalidPage.json.error.message).toMatch(/check the page numbers/i);
-      const afterFailure = await env.api(
-        designer.tokens.accessToken,
-        'GET',
-        `/v1/projects/${proj.json.project.id}/assets`,
-      );
-      expect(afterFailure.json.assets).toHaveLength(2);
-    },
-  );
+        const invalidPage = await env.api(
+          designer.tokens.accessToken,
+          'POST',
+          `/v1/projects/${proj.json.project.id}/assets/${pdfAsset.json.asset.id}/ingest-pdf`,
+          { selectedPages: [1, 2], synthesizeBrief: false },
+        );
+        expect(invalidPage.status).toBe(422);
+        expect(invalidPage.json.error.message).toMatch(/check the page numbers/i);
+        const afterFailure = await env.api(
+          designer.tokens.accessToken,
+          'GET',
+          `/v1/projects/${proj.json.project.id}/assets`,
+        );
+        expect(afterFailure.json.assets).toHaveLength(2);
+      },
+    );
+  });
 
   it('passes page-attributed table data into synthesis and only the concept’s selected pages to prompt compilation', async () => {
     const png = pngFixture().toString('base64');

@@ -81,7 +81,10 @@ jobs:
           cache-dependency-path: services/compute/pyproject.toml
       - name: Install Python compute dependencies
         working-directory: services/compute
-        run: pip install -e ".[dev]"
+        run: |
+          pip install -e ".[dev]"
+          python -m pip check
+          python -c "from importlib.util import find_spec; import pypdfium2, pdfplumber; assert not find_spec('pymupdf') and not find_spec('fitz')"
       - name: Run PDF, CAD, 2D sheet, and Cycles render tests
         working-directory: services/compute
         run: pytest -v
@@ -91,11 +94,11 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Verify Fastify and the real OCCT worker agree on CAD and drawing contracts
+      - name: Verify Fastify with real PDF, CAD, and drawing compute
         run: |
           (cd services/compute && exec python -m spc_compute.server --port 8100) &
           worker=$!
           trap 'kill "$worker" 2>/dev/null || true' EXIT
           curl --retry 20 --retry-delay 1 --retry-connrefused --fail --silent http://127.0.0.1:8100/health
           SPC_CAD_TEST_WORKER_URL=http://127.0.0.1:8100 \
-            pnpm --filter @spc/api exec vitest run test/cad-compute-contract.test.ts
+            pnpm --filter @spc/api exec vitest run test/cad-compute-contract.test.ts test/assets-calibration-pdf.test.ts

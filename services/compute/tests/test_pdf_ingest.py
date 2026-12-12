@@ -2,46 +2,56 @@ import base64
 import json
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
 
 import pdfplumber
-import pymupdf
 from fastapi.testclient import TestClient
 from pdfplumber.page import Page
+from PIL import Image, ImageDraw
+from reportlab.lib.colors import HexColor
+from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen.canvas import Canvas
 
 from spc_compute.pdf_ingest import inspect_and_extract_pdf
 from spc_compute.server import app
 
 
 def _make_brand_pdf() -> bytes:
-    doc = pymupdf.open()
-    p1 = doc.new_page(width=595, height=842)
-    p1.draw_rect(pymupdf.Rect(40, 40, 200, 120), fill=(0.145, 0.388, 0.922))  # #2563eb
-    p1.insert_text((40, 160), "Apex Spatial Brand Book — Primary Accent #2563EB", fontsize=14)
-    p1.insert_text((40, 190), "Fascia Sign Size: 1800 x 450 x 75 mm", fontsize=12)
-    _draw_finish_table(p1, "Brushed brass")
+    buf = BytesIO()
+    pdf = Canvas(buf, pagesize=(595, 842))
+    for text, color, finish in [
+        ("Apex Spatial Brand Book — Primary Accent #2563EB", "#0f766e", "Brushed brass"),
+        ("Page 2 Secondary Spec RAL 3020 #DC2626", "#dc2626", "Satin powder coat"),
+    ]:
+        pdf.setFillColor(HexColor(color))
+        pdf.setStrokeColor(HexColor("#5b21b6"))
+        pdf.rect(40, 722, 160, 80, stroke=1, fill=1)
+        pdf.setFillColor(HexColor("#000000"))
+        pdf.setStrokeColor(HexColor("#000000"))
+        pdf.setFont("Helvetica", 14)
+        pdf.drawString(40, 682, text)
+        pdf.setFont("Helvetica", 12)
+        pdf.drawString(40, 652, "Fascia Sign Size: 1800 x 450 x 75 mm")
+        _draw_finish_table(pdf, finish)
+        pdf.showPage()
+    pdf.save()
+    return buf.getvalue()
 
-    p2 = doc.new_page(width=595, height=842)
-    p2.draw_rect(pymupdf.Rect(40, 40, 200, 120), fill=(0.863, 0.149, 0.149))  # #dc2626
-    p2.insert_text((40, 160), "Page 2 Secondary Spec RAL 3020 #DC2626", fontsize=14)
-    _draw_finish_table(p2, "Satin powder coat")
-    data = doc.tobytes()
-    doc.close()
-    return data
 
-
-def _draw_finish_table(page: pymupdf.Page, finish: str) -> None:
+def _draw_finish_table(page: Canvas, finish: str) -> None:
     for x in (40, 150, 280):
-        page.draw_line((x, 240), (x, 300))
+        page.line(x, 602, x, 542)
     for y in (240, 260, 280, 300):
-        page.draw_line((40, y), (280, y))
-    for point, text in [
+        page.line(40, 842 - y, 280, 842 - y)
+    for (x, y), text in [
         ((45, 254), "Sign type"),
         ((155, 254), "Finish"),
         ((45, 274), "Halo letters"),
         ((155, 274), finish),
         ((45, 294), "Panel"),
     ]:
-        page.insert_text(point, text)
+        page.drawString(x, 842 - y, text)
 
 
 def test_pdf_ingest_extracts_thumbnails_swatches_and_dimensions() -> None:
@@ -50,14 +60,18 @@ def test_pdf_ingest_extracts_thumbnails_swatches_and_dimensions() -> None:
 
     assert result["pageCount"] == 2
     assert result["selectedPages"] == [1, 2]
-    assert result["workerEngine"].startswith("pymupdf-")
+    assert result["workerEngine"].startswith("pypdfium2-")
     assert len(result["pages"]) == 2
 
     page1 = result["pages"][0]
     thumb_bytes = base64.b64decode(page1["thumbnailBase64"])
     assert thumb_bytes[:8] == b"\x89PNG\r\n\x1a\n"
-    assert "#2563eb" in page1["extractedColorsHex"]
-    assert "Apex Spatial Brand Book" in page1["textPreview"]
+    assert {"#2563eb", "#0f766e", "#5b21b6"} <= set(page1["extractedColorsHex"])
+    assert "Apex Spatial Brand Book — Primary Accent" in page1["textPreview"]
+    assert page1["fonts"] == ["Helvetica"]
+    assert (page1["widthPt"], page1["heightPt"]) == (595, 842)
+    with Image.open(BytesIO(thumb_bytes)) as thumbnail:
+        assert max(thumbnail.size) == 720
     assert "1800 x 450 x 75 mm" in result["summary"]["dimensionsMentioned"]
 
 
@@ -99,7 +113,7 @@ def test_pdfplumber_only_extracts_explicitly_selected_pages(monkeypatch) -> None
     }
 
 
-def test_table_failure_and_no_table_do_not_discard_pymupdf_output(monkeypatch) -> None:
+def test_table_failure_and_no_table_do_not_discard_pdfium_output(monkeypatch) -> None:
     def extract(page, *args, **kwargs):
         if page.page_number == 1:
             raise ValueError("private PDF content")
@@ -114,15 +128,48 @@ def test_table_failure_and_no_table_do_not_discard_pymupdf_output(monkeypatch) -
 
 
 def test_image_only_table_is_not_ocr_extracted() -> None:
-    with pymupdf.open(stream=_make_brand_pdf(), filetype="pdf") as source:
-        image = source[0].get_pixmap()
-        with pymupdf.open() as scan:
-            page = scan.new_page(width=595, height=842)
-            page.insert_image(page.rect, pixmap=image)
-            data = scan.tobytes()
-    result = inspect_and_extract_pdf(data, selected_pages=[1])["pages"][0]
+    buf = BytesIO()
+    scan = Canvas(buf, pagesize=(595, 842))
+    with Image.new("RGB", (200, 120), "white") as image:
+        ImageDraw.Draw(image).text((20, 20), "Scan text", fill="black")
+        scan.drawImage(ImageReader(image), 40, 600, 400, 240)
+    scan.save()
+    result = inspect_and_extract_pdf(buf.getvalue(), selected_pages=[1])["pages"][0]
     assert result["imageCount"] == 1
+    assert result["fullText"] == ""
     assert result["tableExtraction"] == {"status": "complete", "tables": [], "truncated": False}
+    [embedded] = result["embeddedImages"]
+    assert embedded["mimeType"] == "image/png"
+    with Image.open(BytesIO(base64.b64decode(embedded["base64"]))) as image:
+        assert image.size == (embedded["width"], embedded["height"]) == (200, 120)
+    preview = inspect_and_extract_pdf(buf.getvalue(), extract_embedded_images=False)["pages"][0]
+    assert preview["imageCount"] == 1
+    assert preview["embeddedImages"] == []
+
+
+def test_thumbnail_stays_bounded_for_large_rotated_page() -> None:
+    buf = BytesIO()
+    pdf = Canvas(buf, pagesize=(8000, 12000))
+    pdf.setPageRotation(90)
+    pdf.drawString(40, 60, "Large drawing")
+    pdf.save()
+    [page] = inspect_and_extract_pdf(buf.getvalue())["pages"]
+    assert (page["widthPt"], page["heightPt"]) == (8000, 12000)
+    assert "Large drawing" in page["fullText"]
+    with Image.open(BytesIO(base64.b64decode(page["thumbnailBase64"]))) as thumbnail:
+        assert max(thumbnail.size) == 720
+
+
+def test_parallel_requests_keep_page_selection_isolated() -> None:
+    data = _make_brand_pdf()
+    selections = [[1], [2]] * 4
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        receipts = list(executor.map(lambda pages: inspect_and_extract_pdf(data, pages), selections))
+    assert [r["selectedPages"] for r in receipts] == selections
+    for receipt, [page_number] in zip(receipts, selections, strict=True):
+        [page] = receipt["pages"]
+        expected = "Brushed brass" if page_number == 1 else "Satin powder coat"
+        assert page["tableExtraction"]["tables"][0]["rows"][1][1] == expected
 
 
 def test_secondary_parser_open_failure_keeps_selected_pages(monkeypatch) -> None:
@@ -189,3 +236,5 @@ def test_http_worker_serves_pdf_and_cad_on_same_process() -> None:
         assert "#dc2626" in response.json()["pages"][0]["extractedColorsHex"]
         assert response.json()["pages"][0]["tableExtraction"]["status"] == "complete"
         assert client.post("/jobs/pdf-ingest", json={"pdfBase64": "%"}).status_code == 400
+        malformed = client.post("/jobs/pdf-ingest", json={"pdfBase64": "bm90IGEgUERG"})
+        assert malformed.status_code == 422

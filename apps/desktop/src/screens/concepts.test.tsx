@@ -184,7 +184,7 @@ it('rejects invalid PDFs at the chooser and keeps saved extraction separate from
     const metadata = {
       pdf: {
         selectedPages: body.selectedPages,
-        workerEngine: 'pymupdf',
+        workerEngine: 'pypdfium2-5.15.2',
         pageCount: 6,
         pages:
           attempts === 1

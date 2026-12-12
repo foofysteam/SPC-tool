@@ -2,7 +2,7 @@
 
 Python compute worker for SpaceCrafter Studio:
 
-- `spc_compute/pdf_ingest.py`: PyMuPDF page thumbnails, text, fonts, colors and images, plus bounded pdfplumber table rows on explicitly selected pages. Preview-only requests do not run the table parser. Image-only scans are not OCRed.
+- `spc_compute/pdf_ingest.py`: pypdfium2/PDFium page thumbnails, text, fonts, colors and images, plus bounded pdfplumber table rows on explicitly selected pages. Preview-only requests do not run the table parser. Image-only scans are not OCRed. Distributions that bundle the compute runtime should include pypdfium2, PDFium and bundled third-party license notices.
 - `spc_compute/cad_engine.py`: STEP upload/parsing via CadQuery/OCP, planar-face catalog extraction, replayable `ops[]` (`scale`, `material_swap`, `cutout`, `artwork`), AP214 XCAF STEP export, and per-part/per-face PBR GLB export for Three.js.
 - `spc_compute/sheet_exporter.py`: OCCT hidden-line projections and annotated DXF, PDF and SVG drawings. These are not verified CNC paths or approval documents.
 - `spc_compute/blender_cycles.py` & `render_worker.py`: Headless Blender Cycles raytracing pipeline with SpaceCrafter calibrated shaders, studio presets, async job queue, stdout sample progress, and content-hash caching.
