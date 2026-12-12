@@ -540,7 +540,8 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
       }
       const exportId = randomUUID();
       const safeName = session.name.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const filename = `${safeName}-${options.purpose}-${options.sheetSize}.${exported.format}`;
+      const layoutLabel = exported.format === 'dxf' ? 'model-space' : options.sheetSize;
+      const filename = `${safeName}-${options.purpose}-${layoutLabel}.${exported.format}`;
       const fileKey = `sheets/${project.id}/${session.id}/${exportId}.${exported.format}`;
       await ctx.storage.put(fileKey, exported.file);
 

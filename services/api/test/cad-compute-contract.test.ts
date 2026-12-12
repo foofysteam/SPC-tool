@@ -260,6 +260,21 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
           ),
         ]),
       );
+
+      const shop = await env.api(adminToken, 'POST', `${sessionUrl}/sheets`, {
+        expectedRevision: rebuilt.json.session.revisionId,
+        format: 'dxf',
+        sheetSize: 'A1',
+        projection: 'first_angle',
+        purpose: 'fabrication',
+      });
+      expect(shop.status, JSON.stringify(shop.json.error)).toBe(201);
+      expect(shop.json.export.filename).toMatch(/-fabrication-model-space\.dxf$/);
+      expect(shop.json.export.drawing).toMatchObject({
+        artifactKind: 'model_space_projection',
+        scaleRatio: '1:1',
+        units: 'mm',
+      });
     } finally {
       await env.close();
     }
