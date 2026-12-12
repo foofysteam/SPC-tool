@@ -26,6 +26,9 @@ export interface StudioOutputPanelProps {
 export interface SheetExporterPanelProps extends StudioOutputPanelProps {
   session: CadSessionDto;
   exportsList: CadExportDto[];
+  listLoading?: boolean;
+  listError?: string;
+  onRetryList?: () => void;
   svgPreview: string | null;
   onGenerateSheet: (opts: Partial<SheetExportRequest>) => Promise<void>;
   onPreviewSvg: (exp: CadExportDto) => Promise<void>;
@@ -126,6 +129,9 @@ export function SheetExporterPanel(props: SheetExporterPanelProps) {
 function DrawingPanel({
   session,
   exportsList,
+  listLoading,
+  listError,
+  onRetryList,
   canWrite,
   busy,
   revision,
@@ -181,7 +187,7 @@ function DrawingPanel({
         <header className="output-heading">
           <p className="output-kicker">Drawing desk</p>
           <h3>2D drawings</h3>
-          <p>Export front, top and side views with model dimensions in millimetres.</p>
+          <p>Export front, top and side views from this saved model.</p>
           <OutputRevision revision={revision} />
         </header>
         {canWrite ? (
@@ -312,13 +318,35 @@ function DrawingPanel({
 
       <div className="output-results">
         {svgPreview && <DrawingPreview key={svgPreview} svg={svgPreview} />}
-        <section className="output-card">
+        <section className="output-card" aria-label="Exported drawings">
           <div className="output-section-label">
             <h3>Exported drawings</h3>
-            <span className="output-chip">{exportsList.length}</span>
+            {!listLoading && !listError && (
+              <span className="output-chip">{exportsList.length}</span>
+            )}
           </div>
-          {exportsList.length === 0 ? (
-            <p className="output-empty">No drawings exported yet.</p>
+          {listLoading ? (
+            <p role="status" className="output-empty">
+              Loading drawings for this revision…
+            </p>
+          ) : listError ? (
+            <>
+              <p role="alert" className="output-alert">
+                {listError}
+              </p>
+              <button type="button" className="output-button output-retry" onClick={onRetryList}>
+                Retry drawings
+              </button>
+            </>
+          ) : exportsList.length === 0 ? (
+            <div className="output-empty">
+              <strong>No drawings exported yet.</strong>
+              <p>
+                {canWrite
+                  ? 'Choose a drawing purpose and format to create the first export for this revision.'
+                  : 'Drawings will appear here when a designer exports one for this revision.'}
+              </p>
+            </div>
           ) : (
             <ul className="output-list">
               {exportsList.map((exp) => (

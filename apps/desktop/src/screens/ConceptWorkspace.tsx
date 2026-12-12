@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useId, useState, type KeyboardEvent } from 'react';
+import { lazy, Suspense, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
   filterCompatibleOptions,
   type AssetDto,
@@ -245,6 +245,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
   const [galleryError, setGalleryError] = useState('');
   const [galleryAttempt, setGalleryAttempt] = useState(0);
   const [galleryLoading, setGalleryLoading] = useState(true);
+  const promptField = useRef<HTMLTextAreaElement>(null);
   const [unavailable, setUnavailable] = useState(false);
 
   const [siteId, setSiteId] = useState('');
@@ -342,7 +343,10 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     let ignore = false;
     authed((token) => conceptsApi.list(token, projectId))
       .then(({ concepts }) => {
-        if (!ignore) setConcepts(concepts.filter((concept) => concept.projectId === projectId));
+        if (!ignore) {
+          setConcepts(concepts.filter((concept) => concept.projectId === projectId));
+          setBrokenPreviews({});
+        }
       })
       .catch((error: unknown) => {
         if (ignore) return;
@@ -684,27 +688,52 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
           </div>
           <div className="concepts-scroll">
             <section {...panelProps('concepts')}>
-              <div className="concepts-heading">
-                <h2>Concept studies</h2>
-                <p className="small muted">Visual direction · concept images are not to scale.</p>
+              <div className="concepts-heading concepts-heading-with-action">
+                <div>
+                  <h2>Concept studies</h2>
+                  <p className="small muted">Visual direction · concept images are not to scale.</p>
+                </div>
+                {!!concepts?.length && (
+                  <button
+                    className="btn ghost"
+                    type="button"
+                    onClick={() => promptField.current?.focus()}
+                  >
+                    Go to design prompt
+                  </button>
+                )}
               </div>
-              {galleryLoading && <p role="status">Loading saved concepts…</p>}
+              {galleryLoading && (
+                <p role="status" className="concepts-state">
+                  Loading saved concepts…
+                </p>
+              )}
               {galleryError && <Message text={galleryError} onAction={refreshGallery} />}
               {generating && (
-                <p role="status">
+                <p role="status" className="concepts-state">
                   {generating === 'compile' ? 'Compiling prompt…' : 'Generating concept image…'}
                 </p>
               )}
               {concepts?.length === 0 && !galleryLoading && !galleryError && (
                 <div className="concepts-empty">
-                  <h3>Start with a reference or a prompt</h3>
-                  <p>
-                    Add site or brand references, then compile a prompt or generate an image from
-                    the inspector.
-                  </p>
-                  <button className="btn ghost" onClick={() => openPanel('references')}>
-                    Manage references
-                  </button>
+                  <h3>Start your first concept</h3>
+                  <p>Add a site photo or brand book for context, or begin with a design prompt.</p>
+                  <div className="concepts-actions">
+                    <button
+                      className="btn"
+                      type="button"
+                      onClick={() => promptField.current?.focus()}
+                    >
+                      Go to design prompt
+                    </button>
+                    <button
+                      className="btn ghost"
+                      type="button"
+                      onClick={() => openPanel('references')}
+                    >
+                      Add references
+                    </button>
+                  </div>
                 </div>
               )}
               <div className="concept-gallery">
@@ -768,13 +797,16 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
 
             <section {...panelProps('references')}>
               <div className="concepts-heading">
-                <h2>Private Asset Vault</h2>
+                <h2>Project references</h2>
                 <p className="small muted">
-                  PNG, JPEG or WebP for images; PDF for brand books. Up to {MAX_UPLOAD_MIB} MiB
-                  each.
+                  Private to this project. PNG, JPEG, WebP or PDF, up to {MAX_UPLOAD_MIB} MiB each.
                 </p>
               </div>
-              {assetsLoading && <p role="status">Loading project references…</p>}
+              {assetsLoading && (
+                <p role="status" className="concepts-state">
+                  Loading project references…
+                </p>
+              )}
               {assetError && <Message text={assetError} onAction={refreshAssets} />}
               <div className="concepts-uploads">
                 {(Object.keys(UPLOADS) as UploadKind[]).map((kind) => (
@@ -809,7 +841,12 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                 ))}
               </div>
               {referenceNotice && <p role="status">{referenceNotice}</p>}
-              {assets?.length === 0 && <p className="muted">No reference files yet.</p>}
+              {assets?.length === 0 && !assetsLoading && !assetError && (
+                <p className="concepts-state">
+                  <strong>No reference files yet.</strong> A site photo or brand book is a good
+                  starting point.
+                </p>
+              )}
               <ul className="concepts-asset-list">
                 {assets
                   ?.filter(
@@ -1040,40 +1077,54 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
 
         <aside className="concepts-inspector" aria-label="Concept inspector">
           <section className="form-stack">
-            <h2>Concept generator</h2>
+            <h2>Concept draft</h2>
             <label>
               Design prompt
               <textarea
+                ref={promptField}
                 rows={3}
                 value={prompt}
                 maxLength={2000}
                 onChange={(e) => setPrompt(e.target.value)}
               />
             </label>
-            <div className="two-col">
-              <label>
-                Image provider
-                <select
-                  value={preferredProvider}
-                  onChange={(e) => setProvider(e.target.value as typeof preferredProvider)}
-                >
-                  <option value="auto">Auto</option>
-                  <option value="gemini">Gemini</option>
-                  <option value="openai">OpenAI</option>
-                </select>
-              </label>
-              <label>
-                Aspect ratio
-                <select
-                  value={aspectRatio}
-                  onChange={(e) => setAspect(e.target.value as typeof aspectRatio)}
-                >
-                  <option value="16:9">16:9</option>
-                  <option value="4:3">4:3</option>
-                  <option value="1:1">1:1</option>
-                </select>
-              </label>
-            </div>
+            <details className="concepts-disclosure">
+              <summary>
+                Image settings{' '}
+                <span>
+                  {aspectRatio} ·{' '}
+                  {preferredProvider === 'auto'
+                    ? 'Auto provider'
+                    : preferredProvider === 'gemini'
+                      ? 'Gemini'
+                      : 'OpenAI'}
+                </span>
+              </summary>
+              <div className="two-col">
+                <label>
+                  Image provider
+                  <select
+                    value={preferredProvider}
+                    onChange={(e) => setProvider(e.target.value as typeof preferredProvider)}
+                  >
+                    <option value="auto">Auto</option>
+                    <option value="gemini">Gemini</option>
+                    <option value="openai">OpenAI</option>
+                  </select>
+                </label>
+                <label>
+                  Aspect ratio
+                  <select
+                    value={aspectRatio}
+                    onChange={(e) => setAspect(e.target.value as typeof aspectRatio)}
+                  >
+                    <option value="16:9">16:9</option>
+                    <option value="4:3">4:3</option>
+                    <option value="1:1">1:1</option>
+                  </select>
+                </label>
+              </div>
+            </details>
             <p className="muted small">
               {site ? site.filename : 'No site photo'} · {activeLogoIds.length} logo ·{' '}
               {activeStyleIds.length} style ·{' '}
@@ -1081,7 +1132,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                 ? `PDF pages ${pdfPages.join(', ')}`
                 : 'No extracted PDF brief in use'}
             </p>
-            <div className="two-col">
+            <div className="concepts-actions">
               <button
                 className="btn ghost"
                 disabled={!canGenerate}
@@ -1090,7 +1141,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                   void generate(true);
                 }}
               >
-                Compile Prompt
+                {generating === 'compile' ? 'Compiling…' : 'Compile Prompt'}
               </button>
               <button
                 className="btn"
@@ -1100,11 +1151,11 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                   void generate(false);
                 }}
               >
-                Generate Concept
+                {generating === 'generate' ? 'Generating…' : 'Generate Concept'}
               </button>
             </div>
             <p className="muted small">
-              Compile Prompt does not request an image. The result records which compiler was used.
+              Compile Prompt prepares text only. Generated images are not to scale.
             </p>
             {generationError && (
               <Message
@@ -1166,7 +1217,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
             )}
           </section>
           <section className="form-stack">
-            <h2>Material &amp; Machine DFM</h2>
+            <h2>Shop review (DFM)</h2>
             {!kb &&
               (kbError ? (
                 <Message
@@ -1181,113 +1232,121 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
               ))}
             {catalog && (
               <>
-                <label>
-                  Artifact archetype
-                  <select
-                    value={archetype?.id ?? ''}
-                    onChange={(e) => setArchetype(e.target.value)}
-                  >
-                    {catalog.archetypes.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <div className="two-col">
-                  <label>
-                    Environment
-                    <select
-                      value={environment}
-                      onChange={(e) => setEnvironment(e.target.value as typeof environment)}
-                    >
-                      <option value="outdoor">Outdoor</option>
-                      <option value="indoor">Indoor</option>
-                    </select>
-                  </label>
-                  <label>
-                    Thickness (mm)
-                    <select
-                      value={thicknessMm}
-                      onChange={(e) => setThickness(Number(e.target.value))}
-                    >
-                      {material?.thicknessesMm.map((t) => (
-                        <option key={t} value={t}>
-                          {t} mm
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-                <label>
-                  Substrate material
-                  <select value={material?.id ?? ''} onChange={(e) => setMaterial(e.target.value)}>
-                    {!material && <option value="">No compatible material</option>}
-                    {compatible?.materials.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Finish
-                  <select value={finish?.id ?? ''} onChange={(e) => setFinish(e.target.value)}>
-                    {!finish && <option value="">No compatible finish</option>}
-                    {finishes.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  LED illumination
-                  <select value={led?.id ?? ''} onChange={(e) => setLed(e.target.value)}>
-                    <option value="">Non-illuminated</option>
-                    {compatible?.ledModules.map((l) => (
-                      <option key={l.id} value={l.id}>
-                        {l.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <fieldset>
-                  <legend>Shop processes</legend>
-                  <div className="chip-grid">
-                    {(Object.keys(PROCESS_LABELS) as ShopProcessId[]).map((id) => (
-                      <label key={id} className="chip-check">
-                        <input
-                          type="checkbox"
-                          checked={processIds.includes(id)}
-                          onChange={() =>
-                            setProcesses((prev) =>
-                              prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id],
-                            )
-                          }
-                        />
-                        {PROCESS_LABELS[id]}
+                <details className="concepts-disclosure">
+                  <summary>Materials &amp; shop inputs</summary>
+                  <div className="form-stack">
+                    <label>
+                      Artifact archetype
+                      <select
+                        value={archetype?.id ?? ''}
+                        onChange={(e) => setArchetype(e.target.value)}
+                      >
+                        {catalog.archetypes.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="two-col">
+                      <label>
+                        Environment
+                        <select
+                          value={environment}
+                          onChange={(e) => setEnvironment(e.target.value as typeof environment)}
+                        >
+                          <option value="outdoor">Outdoor</option>
+                          <option value="indoor">Indoor</option>
+                        </select>
                       </label>
-                    ))}
+                      <label>
+                        Thickness (mm)
+                        <select
+                          value={thicknessMm}
+                          onChange={(e) => setThickness(Number(e.target.value))}
+                        >
+                          {material?.thicknessesMm.map((t) => (
+                            <option key={t} value={t}>
+                              {t} mm
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                    <label>
+                      Substrate material
+                      <select
+                        value={material?.id ?? ''}
+                        onChange={(e) => setMaterial(e.target.value)}
+                      >
+                        {!material && <option value="">No compatible material</option>}
+                        {compatible?.materials.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Finish
+                      <select value={finish?.id ?? ''} onChange={(e) => setFinish(e.target.value)}>
+                        {!finish && <option value="">No compatible finish</option>}
+                        {finishes.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      LED illumination
+                      <select value={led?.id ?? ''} onChange={(e) => setLed(e.target.value)}>
+                        <option value="">Non-illuminated</option>
+                        {compatible?.ledModules.map((l) => (
+                          <option key={l.id} value={l.id}>
+                            {l.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <fieldset>
+                      <legend>Shop processes</legend>
+                      <div className="chip-grid">
+                        {(Object.keys(PROCESS_LABELS) as ShopProcessId[]).map((id) => (
+                          <label key={id} className="chip-check">
+                            <input
+                              type="checkbox"
+                              checked={processIds.includes(id)}
+                              onChange={() =>
+                                setProcesses((prev) =>
+                                  prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id],
+                                )
+                              }
+                            />
+                            {PROCESS_LABELS[id]}
+                          </label>
+                        ))}
+                      </div>
+                      {processIds.length === 0 && (
+                        <p className="small muted">Select at least one shop process.</p>
+                      )}
+                    </fieldset>
+                    <label className="chip-check">
+                      <input
+                        type="checkbox"
+                        checked={allowSeamSplit}
+                        onChange={(e) => setSeamSplit(e.target.checked)}
+                      />{' '}
+                      Consider seam splits (does not create a seam plan)
+                    </label>
                   </div>
-                  {processIds.length === 0 && (
-                    <p className="small muted">Select at least one shop process.</p>
-                  )}
-                </fieldset>
-                <label className="chip-check">
-                  <input
-                    type="checkbox"
-                    checked={allowSeamSplit}
-                    onChange={(e) => setSeamSplit(e.target.checked)}
-                  />{' '}
-                  Consider seam splits (does not create a seam plan)
-                </label>
+                </details>
                 <button
                   className="btn ghost"
                   disabled={!validSpec || checking}
                   onClick={() => void validate()}
                 >
-                  Validate Manufacturability
+                  {checking ? 'Checking…' : 'Run advisory check'}
                 </button>
                 {checkError && (
                   <Message

@@ -19,20 +19,20 @@ const VIEWS: Array<{ id: View; label: string; caption: string; description: stri
   {
     id: 'concepts',
     label: 'Concepts',
-    caption: '01 / DESIGN INTENT',
-    description: 'Bring in references, set dimensions and review early shop constraints.',
+    caption: 'Design intent',
+    description: 'Collect references, set design dimensions and explore visual direction.',
   },
   {
     id: 'cad',
     label: 'CAD',
-    caption: '02 / MODEL WORKSPACE',
-    description: 'Inspect a STEP model, revise geometry and choose materials.',
+    caption: 'Model workspace',
+    description: 'Inspect STEP geometry, make edits and assign finishes.',
   },
   {
     id: 'outputs',
     label: 'Outputs',
-    caption: '03 / REVIEW & HANDOFF',
-    description: 'Create orthographic drawings and studio renders from a model revision.',
+    caption: 'Review & handoff',
+    description: 'Create drawings and renders from a saved model revision.',
   },
 ];
 
@@ -48,7 +48,10 @@ export function ProjectStudio() {
   const [visitedCad, setVisitedCad] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const mainHeading = useRef<HTMLHeadingElement>(null);
+  const viewHeading = useRef<HTMLHeadingElement>(null);
+  const searchField = useRef<HTMLInputElement>(null);
   const moved = useRef(false);
+  const focusView = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -77,7 +80,20 @@ export function ProjectStudio() {
 
   useEffect(() => {
     if (moved.current) mainHeading.current?.focus();
-  }, [selectedId, view]);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!focusView.current) return;
+    focusView.current = false;
+    viewHeading.current?.focus();
+  }, [view]);
+
+  function openView(next: View, focusHeading = false) {
+    moved.current = false;
+    focusView.current = focusHeading;
+    setView(next);
+    if (next !== 'concepts') setVisitedCad(true);
+  }
 
   function chooseProject(id?: string) {
     moved.current = true;
@@ -132,28 +148,27 @@ export function ProjectStudio() {
         </div>
       </header>
 
-      <main id="studio-main" className={project ? 'sc-project' : 'sc-picker'}>
+      <main id="studio-main" tabIndex={-1} className={project ? 'sc-project' : 'sc-picker'}>
         {project ? (
           <>
             <section className="sc-project-head">
               <div className="sc-project-identity">
-                <p className="sc-kicker">PROJECT WORKSPACE</p>
+                <p className="sc-kicker">Project workspace</p>
                 <h1 ref={mainHeading} tabIndex={-1}>
                   {project.name}
                 </h1>
               </div>
               <nav className="sc-sections" aria-label="Workspace sections">
-                {accessibleViews.map(({ id, label }) => (
+                {accessibleViews.map(({ id, label }, index) => (
                   <button
                     type="button"
                     key={id}
                     aria-current={currentView.id === id ? 'page' : undefined}
-                    onClick={() => {
-                      moved.current = false;
-                      setView(id);
-                      if (id !== 'concepts') setVisitedCad(true);
-                    }}
+                    onClick={() => openView(id)}
                   >
+                    <span className="sc-section-number" aria-hidden="true">
+                      0{index + 1}
+                    </span>
                     {label}
                   </button>
                 ))}
@@ -161,14 +176,18 @@ export function ProjectStudio() {
             </section>
             <section className="sc-view" aria-label={currentView.label}>
               <header className="sc-view-head">
-                <p className="sc-kicker">{currentView.caption}</p>
-                <h2>{currentView.label}</h2>
-                <p>{currentView.description}</p>
+                <div>
+                  <p className="sc-kicker">{currentView.caption}</p>
+                  <h2 ref={viewHeading} tabIndex={-1}>
+                    {currentView.label}
+                  </h2>
+                </div>
+                <p className="sc-view-description">{currentView.description}</p>
               </header>
               <Suspense
                 fallback={
                   <p role="status" className="sc-state">
-                    Opening workspace…
+                    Opening {currentView.label}…
                   </p>
                 }
               >
@@ -181,7 +200,8 @@ export function ProjectStudio() {
                       key={project.id}
                       project={project}
                       view={currentView.id === 'outputs' ? 'outputs' : 'cad'}
-                      onOpenCad={() => setView('cad')}
+                      onOpenCad={() => openView('cad', true)}
+                      onOpenOutputs={() => openView('outputs', true)}
                     />
                   </div>
                 )}
@@ -227,6 +247,7 @@ export function ProjectStudio() {
                     <span>Find a project</span>
                     <input
                       type="search"
+                      ref={searchField}
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
                       placeholder="Search projects"
@@ -264,8 +285,18 @@ export function ProjectStudio() {
                 </div>
               )}
               {projects.length > 0 && visible.length === 0 && (
-                <div className="sc-state" role="status">
-                  No projects match your search.
+                <div className="sc-state">
+                  <p role="status">No projects match your search.</p>
+                  <button
+                    className="btn ghost"
+                    type="button"
+                    onClick={() => {
+                      setSearch('');
+                      searchField.current?.focus();
+                    }}
+                  >
+                    Clear search
+                  </button>
                 </div>
               )}
               {visible.length > 0 && (

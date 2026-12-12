@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectStudio } from './ProjectStudio';
 
@@ -47,5 +48,20 @@ describe('project studio navigation', () => {
     fireEvent.click(await screen.findByRole('button', { name: /open north wall/i }));
     expect(await screen.findByText('North wall references')).toBeInTheDocument();
     expect(screen.queryByText('Atrium references')).not.toBeInTheDocument();
+  });
+
+  it('lets a keyboard user clear a search and returns focus to the field', async () => {
+    const user = userEvent.setup();
+    list.mockResolvedValue({ projects: [{ id: 'one', name: 'Atrium' }] });
+    render(<ProjectStudio />);
+    const search = await screen.findByRole('searchbox');
+    await user.type(search, 'no results');
+    expect(await screen.findByText(/no projects match/i)).toBeVisible();
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Clear search' })).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue('');
+    expect(screen.getByRole('button', { name: 'Open Atrium' })).toBeVisible();
   });
 });

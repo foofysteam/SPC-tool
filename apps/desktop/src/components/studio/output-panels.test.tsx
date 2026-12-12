@@ -164,12 +164,49 @@ it('keeps the last known queue visible when polling fails and allows reconnectin
     />,
   );
   expect(screen.getByText(revision.label)).toBeInTheDocument();
-  expect(screen.getByText('In-app preview')).toBeInTheDocument();
+  expect(screen.getByText(/CAD viewport is an in-app preview/)).toBeInTheDocument();
   expect(screen.getByText('Queued')).toBeInTheDocument();
-  expect(screen.getByRole('alert')).toHaveTextContent('Showing the last known job status');
+  expect(screen.getByRole('alert')).toHaveTextContent('Network unavailable');
   expect(screen.queryByRole('progressbar')).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole('button', { name: 'Retry status' }));
   expect(onRetryPoll).toHaveBeenCalledOnce();
+});
+
+it('distinguishes loading or failed output history from an empty revision', async () => {
+  const retryDrawings = vi.fn();
+  const retryRenders = vi.fn(ok);
+  const drawings = { ...sheetProps(), exportsList: [], onRetryList: retryDrawings };
+  const renders = { ...renderProps(), renders: [], onRetryPoll: retryRenders };
+  const view = render(
+    <>
+      <SheetExporterPanel {...drawings} listLoading />
+      <RenderQueuePanel {...renders} listLoading />
+    </>,
+  );
+  expect(screen.getByText('Loading drawings for this revision…')).toBeVisible();
+  expect(screen.getByText('Checking render queue…')).toBeVisible();
+  expect(screen.queryByText('No drawings exported yet.')).not.toBeInTheDocument();
+  expect(screen.queryByText('No Cycles renders queued yet.')).not.toBeInTheDocument();
+  view.rerender(
+    <>
+      <SheetExporterPanel {...drawings} listError="Drawing history unavailable" />
+      <RenderQueuePanel {...renders} pollError="Queue unavailable" />
+    </>,
+  );
+  expect(screen.queryByText('No drawings exported yet.')).not.toBeInTheDocument();
+  expect(screen.queryByText('No Cycles renders queued yet.')).not.toBeInTheDocument();
+  await userEvent.click(screen.getByRole('button', { name: 'Retry drawings' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Retry status' }));
+  expect(retryDrawings).toHaveBeenCalledOnce();
+  expect(retryRenders).toHaveBeenCalledOnce();
+  view.rerender(
+    <>
+      <SheetExporterPanel {...drawings} />
+      <RenderQueuePanel {...renders} />
+    </>,
+  );
+  expect(screen.getByText('No drawings exported yet.')).toBeVisible();
+  expect(screen.getByText('No Cycles renders queued yet.')).toBeVisible();
 });
 
 it('keeps cancellation recoverable and waits for the real worker status', async () => {

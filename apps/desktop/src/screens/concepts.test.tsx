@@ -81,6 +81,20 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+it('provides a keyboard route from the empty gallery to the draft', async () => {
+  const user = userEvent.setup();
+  mockProject();
+  render(view);
+  const jump = await screen.findByRole('button', { name: 'Go to design prompt' });
+  jump.focus();
+  await user.keyboard('{Enter}');
+  expect(screen.getByRole('textbox', { name: 'Design prompt' })).toHaveFocus();
+  expect(
+    screen.getByText('Image settings', { exact: false }).closest('details'),
+  ).not.toHaveAttribute('open');
+  expect(screen.getByRole('button', { name: 'Compile Prompt' })).toBeVisible();
+});
+
 it('keeps entered dimensions until a deliberate keyboard-created estimate is applied', async () => {
   const user = userEvent.setup();
   const fetchMock = mockProject([photo], (url, body) => {
@@ -227,7 +241,7 @@ it('bounds advisory findings and compiled prompts to the submitted draft', async
   render(view);
   const inspector = await screen.findByRole('complementary', { name: /concept inspector/i });
   expect(within(inspector).getByText(/not checked for this draft/i)).toBeInTheDocument();
-  await user.click(await screen.findByRole('button', { name: /validate manufacturability/i }));
+  await user.click(await screen.findByRole('button', { name: 'Run advisory check' }));
   expect(await screen.findByText(/checks passed for supplied inputs/i)).toBeInTheDocument();
   expect(within(inspector).getByText(/KB v3/i)).toBeInTheDocument();
   await user.click(screen.getByRole('button', { name: /compile prompt/i }));
@@ -275,7 +289,7 @@ it('does not expose late assets or DFM while a different project is active', asy
   const { rerender } = render(view);
   await user.click(screen.getByRole('tab', { name: 'Site scale' }));
   expect(await screen.findByRole('option', { name: photo.filename })).toBeVisible();
-  await user.click(screen.getByRole('button', { name: 'Validate Manufacturability' }));
+  await user.click(screen.getByRole('button', { name: 'Run advisory check' }));
   await waitFor(() => expect(finish['dfm/validate']).toBeDefined());
 
   rerender(<ConceptWorkspace projectId="p2" project={{ ...project, id: 'p2', name: 'Annex' }} />);

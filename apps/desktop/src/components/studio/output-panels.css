@@ -1,7 +1,7 @@
 .output-panel {
   --output-ink: #1d302d;
   --output-muted: #4a5e57;
-  --output-paper: #fbf8f0;
+  --output-paper: #fffefa;
   --output-white: #fffdf8;
   --output-line: #d3d9cd;
   --output-control: #828f85;
@@ -27,9 +27,9 @@
   gap: 12px;
 }
 
-@media (min-width: 1050px) {
+@media (min-width: 900px) {
   .output-panel {
-    grid-template-columns: minmax(330px, 0.72fr) minmax(0, 1fr);
+    grid-template-columns: minmax(315px, 0.78fr) minmax(0, 1fr);
   }
 }
 
@@ -42,10 +42,10 @@
 .output-card {
   display: grid;
   min-width: 0;
-  gap: 12px;
-  padding: 14px;
+  gap: 9px;
+  padding: 12px;
   border: 1px solid var(--output-line);
-  border-radius: 12px;
+  border-radius: 9px;
   background: var(--output-paper);
 }
 
@@ -58,19 +58,18 @@
 .output-section-label h3 {
   margin: 0;
   color: var(--output-ink);
-  font-family: Georgia, ui-serif, serif;
-  font-weight: 500;
+  font-weight: 680;
   line-height: 1.15;
   letter-spacing: -0.02em;
   text-transform: none;
 }
 
 .output-heading h3 {
-  font-size: 1.6rem;
+  font-size: 1.35rem;
 }
 
 .output-section-label h3 {
-  font-size: 1.2rem;
+  font-size: 1rem;
 }
 
 .output-kicker,
@@ -163,8 +162,7 @@
   accent-color: var(--output-teal);
 }
 
-.output-grid,
-.output-modes {
+.output-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
   gap: 8px;
@@ -211,8 +209,7 @@
 
 .output-note,
 .output-meta,
-.output-status,
-.output-modes p {
+.output-status {
   color: var(--output-muted);
   font-size: 0.8rem;
 }
@@ -232,15 +229,6 @@
 .output-form > .output-status:not(:empty),
 .output-form > .output-alert {
   margin-top: 8px;
-}
-
-.output-modes > div {
-  border-inline-start: 2px solid var(--output-control);
-  padding-inline-start: 8px;
-}
-
-.output-modes > div:last-child {
-  border-color: var(--output-teal);
 }
 
 .output-button {
@@ -294,10 +282,19 @@
 }
 
 .output-empty {
-  padding: 10px;
-  border: 1px dashed var(--output-control);
+  padding: 12px;
+  border: 1px solid var(--output-line);
+  background: #f0f3eb;
   border-radius: 6px;
   color: var(--output-muted);
+}
+.output-empty strong {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--output-ink);
+}
+.output-retry {
+  justify-self: start;
 }
 
 .output-list {

@@ -283,9 +283,7 @@ describe('desktop shell & studio workspace', () => {
 
     render(<App />);
     await userEvent.click(await screen.findByRole('button', { name: 'Open Flagship' }));
-    await userEvent.click(
-      await screen.findByRole('button', { name: 'Validate Manufacturability' }),
-    );
+    await userEvent.click(await screen.findByRole('button', { name: 'Run advisory check' }));
     expect(
       await screen.findByText(/PVC releases toxic hydrogen chloride gas/i),
     ).toBeInTheDocument();

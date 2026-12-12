@@ -60,10 +60,12 @@ export function CadStudio({
   project,
   view,
   onOpenCad,
+  onOpenOutputs,
 }: {
   project: ProjectDto;
   view: 'cad' | 'outputs';
   onOpenCad: () => void;
+  onOpenOutputs: () => void;
 }) {
   const role = useAuth((s) => s.user!.role);
   const authed = useAuth((s) => s.authed);
@@ -74,12 +76,20 @@ export function CadStudio({
   const [sample, setSample] = useState('');
   const [mutation, setMutation] = useState<string>();
   const [failure, setFailure] = useState<string>();
+  const [stale, setStale] = useState(false);
+  const [addingModel, setAddingModel] = useState(false);
   const [editor, setEditor] = useState<EditorTab>('edit');
   const [attempt, setAttempt] = useState(0);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const active =
     sessions.value?.find((session) => session.id === selectedId) ?? sessions.value?.[0];
   const alive = useRef(false);
+  const addModelButton = useRef<HTMLButtonElement>(null);
+  const stepChooser = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (addingModel && view === 'cad') stepChooser.current?.focus();
+  }, [addingModel, view]);
 
   useEffect(() => {
     alive.current = true;
@@ -122,12 +132,14 @@ export function CadStudio({
 
   function reload() {
     setFailure(undefined);
+    setStale(false);
     setSessions(LOADING);
     setAttempt((n) => n + 1);
   }
 
   async function revise(label: string, action: () => Promise<{ session: CadSessionDto }>) {
     setFailure(undefined);
+    setStale(false);
     setMutation(label);
     try {
       const { session } = await action();
@@ -139,8 +151,10 @@ export function CadStudio({
       setSelectedId(session.id);
       return true;
     } catch (e) {
-      if (alive.current)
+      if (alive.current) {
+        setStale(e instanceof ApiRequestError && e.status === 409);
         setFailure(message(e, 'Couldn’t save the model. The last saved revision is unchanged.'));
+      }
       return false;
     } finally {
       if (alive.current) setMutation(undefined);
@@ -155,7 +169,7 @@ export function CadStudio({
       setFailure('Choose a non-empty .step or .stp file up to 50 MB.');
       return;
     }
-    await revise('Importing and checking STEP…', async () => {
+    const saved = await revise('Importing and checking STEP…', async () => {
       const stepBase64 = base64(await file.arrayBuffer());
       return authed((token) =>
         cadApi.uploadStepSession(token, project.id, {
@@ -165,22 +179,47 @@ export function CadStudio({
         }),
       );
     });
+    if (saved) finishIntake();
+  }
+
+  function finishIntake() {
+    setAddingModel(false);
+    // Focus the persistent control after the new model and revision are shown.
+    requestAnimationFrame(() => addModelButton.current?.focus());
   }
 
   const sampleId = sample || catalog.value?.[0]?.id || '';
   return (
     <>
-      {canWrite && view === 'cad' && (
+      {sessions.value && !active && (
+        <div className="sc-state sc-state-welcome">
+          <strong>No model in this project</strong>
+          <p>
+            {!canWrite
+              ? 'A designer can add a model for your review.'
+              : view === 'outputs'
+                ? 'Add a STEP model in CAD first, then return here for drawings and renders.'
+                : 'Import a STEP file or start with a sample. Your original stays unchanged.'}
+          </p>
+          {view === 'outputs' && canWrite && (
+            <button type="button" className="btn" onClick={onOpenCad}>
+              Open CAD workspace
+            </button>
+          )}
+        </div>
+      )}
+      {canWrite && view === 'cad' && !!sessions.value && (!active || addingModel) && (
         <div className="sc-cad-intake">
           <section className="studio-card">
             <h3>Import a STEP model</h3>
             <label>
               <span className="muted small">STEP or STP · up to 50 MB</span>
               <input
+                ref={stepChooser}
                 aria-label="Choose STEP file"
                 type="file"
                 accept=".step,.stp"
-                disabled={!!mutation || sessions.loading}
+                disabled={!!mutation}
                 onChange={(e) => void upload(e)}
               />
             </label>
@@ -225,13 +264,15 @@ export function CadStudio({
                 <button
                   type="button"
                   className="btn ghost"
-                  disabled={!!mutation || !sampleId || sessions.loading}
+                  disabled={!!mutation || !sampleId}
                   onClick={() =>
                     void revise('Building sample STEP…', () =>
                       authed((token) =>
                         cadApi.createSampleSession(token, project.id, { sampleId }),
                       ),
-                    )
+                    ).then((saved) => {
+                      if (saved) finishIntake();
+                    })
                   }
                 >
                   Load sample
@@ -249,9 +290,11 @@ export function CadStudio({
       {failure && (
         <div role="alert" className="sc-state error">
           {failure}{' '}
-          <button type="button" className="btn ghost" onClick={reload}>
-            Reload models
-          </button>
+          {stale && (
+            <button type="button" className="btn ghost" onClick={reload}>
+              Reload models
+            </button>
+          )}
         </div>
       )}
       {sessions.loading && (
@@ -265,23 +308,6 @@ export function CadStudio({
           <button className="btn" type="button" onClick={reload}>
             Retry models
           </button>
-        </div>
-      )}
-      {sessions.value && !active && (
-        <div className="sc-state">
-          <strong>No model in this project</strong>
-          <p>
-            {!canWrite
-              ? 'A designer can add a model for your review.'
-              : view === 'outputs'
-                ? 'Go to CAD to upload a STEP file or open a sample before creating an output.'
-                : 'Import a STEP file or open a sample above to inspect a model and create a revision.'}
-          </p>
-          {view === 'outputs' && canWrite && (
-            <button type="button" className="btn" onClick={onOpenCad}>
-              Open CAD workspace
-            </button>
-          )}
         </div>
       )}
       {active && (
@@ -313,9 +339,28 @@ export function CadStudio({
               <small className="sc-output-scope">Showing this revision’s outputs only</small>
             )}
           </div>
-          <button type="button" className="btn ghost" disabled={!!mutation} onClick={reload}>
-            Reload models
-          </button>
+          <div className="sc-revision-actions">
+            {view === 'cad' && canWrite && (
+              <button
+                type="button"
+                ref={addModelButton}
+                className="btn ghost"
+                disabled={!!mutation}
+                aria-expanded={addingModel}
+                onClick={() => setAddingModel((open) => !open)}
+              >
+                {addingModel ? 'Hide model intake' : 'Add model'}
+              </button>
+            )}
+            <button type="button" className="btn ghost" disabled={!!mutation} onClick={reload}>
+              Reload models
+            </button>
+            {view === 'cad' && (
+              <button type="button" className="btn" disabled={!!mutation} onClick={onOpenOutputs}>
+                Open outputs <span aria-hidden="true">→</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
       {active && (
@@ -409,7 +454,11 @@ function RevisionWorkspace({
       )}
       {view === 'cad' ? (
         <div className="sc-cad-grid">
-          <section aria-label="STEP model preview">
+          <section className="sc-preview-desk" aria-label="STEP model preview">
+            <header className="sc-preview-head">
+              <h3>Model preview</h3>
+              <span>Interactive · not a render</span>
+            </header>
             <nav className="sc-subnav" aria-label="Model camera">
               {CAMERAS.map(([id, label]) => (
                 <button
@@ -434,7 +483,7 @@ function RevisionWorkspace({
               onSelect={selectFace}
             />
           </section>
-          <aside aria-label="CAD inspector">
+          <aside className="sc-cad-inspector" aria-label="CAD inspector">
             <nav className="sc-subnav" aria-label="CAD tools">
               <button
                 type="button"
@@ -644,11 +693,11 @@ type OutputProps = {
 function Drawings({ session, canWrite, download }: OutputProps) {
   const authed = useAuth((s) => s.authed);
   const [list, setList] = useState<Load<CadExportDto[]>>(LOADING);
-  const [attempt, setAttempt] = useState(0);
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [issue, setIssue] = useState<string>();
   const previewRequest = useRef({ current: 0 });
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let mounted = true;
     const previewSequence = previewRequest.current;
@@ -706,26 +755,6 @@ function Drawings({ session, canWrite, download }: OutputProps) {
   }
   return (
     <>
-      {list.loading && (
-        <p className="sc-state" role="status">
-          Loading drawings…
-        </p>
-      )}
-      {list.issue && (
-        <div className="sc-state">
-          <p role="alert">{list.issue}</p>
-          <button
-            className="btn ghost"
-            type="button"
-            onClick={() => {
-              setList(LOADING);
-              setAttempt((n) => n + 1);
-            }}
-          >
-            Retry drawings
-          </button>
-        </div>
-      )}
       {issue && (
         <p className="error" role="alert">
           {issue}
@@ -739,7 +768,13 @@ function Drawings({ session, canWrite, download }: OutputProps) {
         }}
         exportsList={list.value ?? []}
         canWrite={canWrite}
-        busy={busy || list.loading}
+        busy={busy || list.loading || !!list.issue}
+        listLoading={list.loading}
+        listError={list.issue}
+        onRetryList={() => {
+          setList(LOADING);
+          setAttempt((n) => n + 1);
+        }}
         svgPreview={preview}
         onGenerateSheet={create}
         onPreviewSvg={show}
@@ -752,13 +787,13 @@ function Drawings({ session, canWrite, download }: OutputProps) {
 function Renders({ session, canWrite, download }: OutputProps) {
   const authed = useAuth((s) => s.authed);
   const [jobs, setJobs] = useState<Load<RenderJobDto[]>>(LOADING);
-  const [attempt, setAttempt] = useState(0);
   const [pollIssue, setPollIssue] = useState<string>();
   const [images, setImages] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const resources = useRef(new Map<string, string>());
   const active = useRef(false);
   const request = useRef(0);
+  const refreshing = useRef(false);
   const { projectId, id, revisionId } = session;
   const pending = jobs.value?.some(({ status }) => PENDING.includes(status)) ?? false;
   useEffect(() => {
@@ -785,12 +820,16 @@ function Renders({ session, canWrite, download }: OutputProps) {
     return () => {
       cancelled = true;
     };
-  }, [authed, projectId, id, revisionId, attempt]);
+  }, [authed, projectId, id, revisionId]);
   useEffect(() => {
     if (!pending || pollIssue || busy) return;
     let stopped = false;
     let timer: number;
     async function poll() {
+      if (refreshing.current) {
+        if (!stopped) timer = window.setTimeout(() => void poll(), 1500);
+        return;
+      }
       const call = ++request.current;
       try {
         const { renders } = await authed((token) =>
@@ -841,50 +880,51 @@ function Renders({ session, canWrite, download }: OutputProps) {
       if (active.current) setBusy(false);
     }
   }
+  async function refreshQueue() {
+    refreshing.current = true;
+    setBusy(true);
+    const call = ++request.current;
+    try {
+      const { renders } = await authed((token) =>
+        cadApi.listRenders(token, projectId, id, revisionId),
+      );
+      if (active.current && call === request.current) {
+        setJobs({ value: renders, loading: false });
+        setPollIssue(undefined);
+      }
+    } catch (e) {
+      if (active.current && call === request.current)
+        setPollIssue('Could not reconnect to the render queue.');
+      throw e;
+    } finally {
+      refreshing.current = false;
+      if (active.current) setBusy(false);
+    }
+  }
   return (
-    <>
-      {jobs.loading && (
-        <p className="sc-state" role="status">
-          Checking render queue…
-        </p>
-      )}
-      {(jobs.issue || pollIssue) && (
-        <div className="sc-state">
-          <p role="alert">{jobs.issue ?? pollIssue}</p>
-          <button
-            className="btn ghost"
-            type="button"
-            onClick={() => {
-              setPollIssue(undefined);
-              if (jobs.issue) setJobs(LOADING);
-              setAttempt((n) => n + 1);
-            }}
-          >
-            Reconnect to render queue
-          </button>
-        </div>
-      )}
-      <RenderQueuePanel
-        revision={{ id: revisionId, label: `${session.name} · ${revisionId.slice(0, 8)}` }}
-        renders={jobs.value ?? []}
-        renderImages={images}
-        canWrite={canWrite}
-        busy={busy || jobs.loading}
-        onSubmitRender={(opts: Partial<RenderJobRequest>) =>
-          mutate('Couldn’t queue a Cycles render. Try again.', () =>
-            authed((token) =>
-              cadApi.submitRender(token, projectId, id, { ...opts, expectedRevision: revisionId }),
-            ),
-          )
-        }
-        onCancelRender={(jobId) =>
-          mutate('Couldn’t cancel this job. Refresh the queue and try again.', () =>
-            authed((token) => cadApi.cancelRenderJob(token, projectId, id, jobId)),
-          )
-        }
-        onLoadRenderImage={loadImage}
-        onDownloadBinary={download}
-      />
-    </>
+    <RenderQueuePanel
+      revision={{ id: revisionId, label: `${session.name} · ${revisionId.slice(0, 8)}` }}
+      renders={jobs.value ?? []}
+      renderImages={images}
+      canWrite={canWrite}
+      busy={busy || jobs.loading || !!jobs.issue || !!pollIssue}
+      listLoading={jobs.loading}
+      pollError={jobs.issue ?? pollIssue}
+      onRetryPoll={refreshQueue}
+      onSubmitRender={(opts: Partial<RenderJobRequest>) =>
+        mutate('Couldn’t queue a Cycles render. Try again.', () =>
+          authed((token) =>
+            cadApi.submitRender(token, projectId, id, { ...opts, expectedRevision: revisionId }),
+          ),
+        )
+      }
+      onCancelRender={(jobId) =>
+        mutate('Couldn’t cancel this job. Refresh the queue and try again.', () =>
+          authed((token) => cadApi.cancelRenderJob(token, projectId, id, jobId)),
+        )
+      }
+      onLoadRenderImage={loadImage}
+      onDownloadBinary={download}
+    />
   );
 }

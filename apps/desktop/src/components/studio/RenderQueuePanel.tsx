@@ -10,6 +10,7 @@ import {
 export interface RenderQueuePanelProps extends StudioOutputPanelProps {
   renders: RenderJobDto[];
   renderImages: Record<string, string>;
+  listLoading?: boolean;
   /** Set by the workspace when automatic polling/reloading fails. */
   pollError?: boolean | string | null;
   /** Refreshes the current scope; reject if status is still unavailable. */
@@ -57,6 +58,7 @@ export function RenderQueuePanel({
   canWrite,
   busy,
   revision,
+  listLoading,
   pollError,
   onRetryPoll,
   onSubmitRender,
@@ -76,21 +78,9 @@ export function RenderQueuePanel({
         <header className="output-heading">
           <p className="output-kicker">Render studio</p>
           <h3>Model renders</h3>
+          <p>Queue a Blender Cycles job to create a PNG of this saved model.</p>
           <OutputRevision revision={revision} />
         </header>
-        <div className="output-modes">
-          <div>
-            <strong>In-app preview</strong>
-            <p>Interactive 3D viewport. No render job or file.</p>
-          </div>
-          <div>
-            <strong>Queued Cycles</strong>
-            <p>
-              Blender worker produces a PNG. It can use a supported GPU or fall back to CPU; the
-              device used isn’t reported.
-            </p>
-          </div>
-        </div>
         {canWrite ? (
           <form
             className="output-form"
@@ -152,41 +142,60 @@ export function RenderQueuePanel({
         ) : (
           <p className="output-note">You can preview and download completed renders shared here.</p>
         )}
+        <p className="output-note">
+          The CAD viewport is an in-app preview. Cycles uses a supported GPU or falls back to CPU;
+          the device used isn’t reported.
+        </p>
       </section>
 
-      <section className="output-card">
+      <section className="output-card" aria-label="Render queue">
         <div className="output-section-label">
           <h3>Render queue</h3>
-          <span className="output-chip">{renders.length}</span>
+          {!listLoading && !pollError && <span className="output-chip">{renders.length}</span>}
+          {onRetryPoll && !pollError && !listLoading && renders.length > 0 && (
+            <button
+              type="button"
+              className="output-button"
+              disabled={refresh.pending}
+              onClick={refreshStatus}
+            >
+              Refresh status
+            </button>
+          )}
         </div>
         {pollError && !refresh.failed('refresh') && (
           <p role="alert" className="output-alert">
-            {DISCONNECTED}
+            {typeof pollError === 'string' ? pollError : DISCONNECTED}
           </p>
         )}
-        {onRetryPoll && (
+        {onRetryPoll && (pollError || refresh.failed('refresh')) && (
           <div className="output-actions">
             <button
               type="button"
               className="output-button"
               disabled={refresh.pending}
-              onClick={() =>
-                void refresh.run('refresh', onRetryPoll, {
-                  pending: 'Checking render status…',
-                  success: 'Render status refreshed.',
-                  error: DISCONNECTED,
-                })
-              }
+              onClick={refreshStatus}
             >
               {pollError || refresh.failed('refresh') ? 'Retry status' : 'Refresh status'}
             </button>
           </div>
         )}
         <OutputActionStatus state={refresh.state} />
-        {renders.length === 0 ? (
-          <p className="output-empty">
-            {pollError ? 'No render status is available yet.' : 'No Cycles renders queued yet.'}
+        {listLoading ? (
+          <p role="status" className="output-empty">
+            Checking render queue…
           </p>
+        ) : renders.length === 0 ? (
+          !pollError && (
+            <div className="output-empty">
+              <strong>No Cycles renders queued yet.</strong>
+              <p>
+                {canWrite
+                  ? 'Pick a studio preset and render a PNG from this revision.'
+                  : 'Completed renders will appear here when a designer shares them.'}
+              </p>
+            </div>
+          )
         ) : (
           <ul className="output-list">
             {renders.map((job) => (
@@ -207,6 +216,15 @@ export function RenderQueuePanel({
       </section>
     </div>
   );
+
+  function refreshStatus() {
+    if (!onRetryPoll) return;
+    void refresh.run('refresh', onRetryPoll, {
+      pending: 'Checking render status…',
+      success: 'Render status refreshed.',
+      error: DISCONNECTED,
+    });
+  }
 }
 
 function RenderRow({
