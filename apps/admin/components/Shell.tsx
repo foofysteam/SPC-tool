@@ -14,6 +14,7 @@ export function Shell({ children }: { children: ReactNode }) {
         <h1>SpaceCrafter Admin</h1>
         <Link href="/users">Users &amp; seats</Link>
         <Link href="/projects">Clients &amp; projects</Link>
+        <Link href="/kb">Shop KB &amp; DFM</Link>
         <Link href="/audit">Audit log</Link>
         <button onClick={logout}>Sign out</button>
       </nav>

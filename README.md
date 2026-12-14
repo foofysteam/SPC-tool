@@ -1,20 +1,20 @@
 # SPC-tool — SpaceCrafter image studio
 
-Foundation of the SpaceCrafter spatial-branding studio: a credential-gated desktop client, an admin portal, and an API. Image generation, CAD and compute workers are **not** implemented yet (see [Status](#status)).
+SpaceCrafter Studio is a private desktop workspace for spatial branding. Open a project to work on design references and concept checks, inspect and revise a STEP model, or create drawings and renders for review.
 
 ## Layout
 
-| Path               | What it is                                                                                                  |
-| ------------------ | ----------------------------------------------------------------------------------------------------------- |
-| `apps/desktop`     | Tauri v2 desktop client: React 19 + TypeScript + Vite + Three.js (R3F). Login screen and empty workspace.   |
-| `apps/admin`       | Next.js 15 admin portal + BFF. Create/disable users, issue credentials, orgs, projects, audit log.          |
-| `services/api`     | Fastify 5 API, Drizzle ORM, Postgres (embedded PGlite by default). Auth, access control, model-router stub. |
-| `packages/shared`  | Roles/permissions, zod schemas and DTOs shared by all apps.                                                 |
-| `services/compute` | Placeholder for the Python compute workers (not part of the pnpm workspace).                                |
+| Path               | What it is                                                                                               |
+| ------------------ | -------------------------------------------------------------------------------------------------------- |
+| `apps/desktop`     | Tauri v2 desktop client: project picker, Concepts, CAD and Outputs.                                      |
+| `apps/admin`       | Next.js 15 admin portal + BFF. Create/disable users, issue credentials, orgs, projects, audit log.       |
+| `services/api`     | Fastify 5 API with Drizzle and Postgres (embedded PGlite by default), project access and private assets. |
+| `packages/shared`  | Roles/permissions, zod schemas and DTOs shared by all apps.                                              |
+| `services/compute` | Python worker for PDF extraction, OCCT STEP rebuilds and drawings, and Blender Cycles renders.           |
 
 ## Prerequisites
 
-- Node >= 20 (see `.nvmrc`) and pnpm 10 (`corepack enable`)
+- Node.js 22.13 or newer (use `nvm use` for Node 22) and pnpm 10 (`corepack enable`)
 - Optional: Docker, for a real Postgres (`docker compose up -d`)
 - Optional: Rust toolchain + [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) to run the native shell
 
@@ -35,9 +35,18 @@ pnpm dev:admin                                      # http://localhost:3100
 # 3. Desktop client (browser dev mode)
 pnpm dev:desktop                                    # http://localhost:1420
 # native shell: pnpm --filter @spc/desktop tauri dev
+
+# 4. Python worker (separate terminal; Python 3.11+)
+cd services/compute
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev]"
+python -m spc_compute.server --port 8100
 ```
 
-To use real Postgres instead of PGlite: `docker compose up -d` and set `DATABASE_URL=postgres://spc:spc@localhost:5432/spc` in `services/api/.env`. Migrations (`services/api/drizzle`) are applied automatically at startup; regenerate with `pnpm --filter @spc/api db:generate` after schema changes.
+Set `COMPUTE_WORKER_URL=http://127.0.0.1:8100` for HTTP PDF extraction; leaving it unset uses the local Python CLI at `PYTHON_BIN`. `CAD_COMPUTE_URL` defaults to the same worker port. Renders also require Blender. See the [compute setup](services/compute/README.md).
+
+To use real Postgres instead of PGlite: `docker compose up -d` and set `DATABASE_URL=postgres://spc:spc@localhost:5432/spc` in `services/api/.env`. Migrations (`services/api/drizzle`) are applied automatically at startup. The migrations upgrade foundation to the image tables, then the CAD tables; regenerate with `pnpm --filter @spc/api db:generate` after schema changes.
 
 ## Commands
 
@@ -54,13 +63,13 @@ pnpm check       # lint + typecheck + test
 
 See `services/api/.env.example`, `apps/admin/.env.example`, `apps/desktop/.env.example`. `.env*` files are git-ignored; never commit secrets.
 
-| Variable                                                | Where | Notes                                                               |
-| ------------------------------------------------------- | ----- | ------------------------------------------------------------------- |
-| `DATABASE_URL`                                          | api   | Empty = embedded PGlite in `DATA_DIR`                               |
-| `JWT_SECRET`                                            | api   | Required (>= 32 chars) in production; random ephemeral value in dev |
-| `CORS_ORIGINS`                                          | api   | Defaults to the Vite dev server and Tauri webview origins           |
-| `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | api   | Read by the model-router stub; nothing calls the providers yet      |
-| `API_URL`                                               | admin | Base URL of the API, used server-side by the BFF                    |
+| Variable                                                | Where | Notes                                                                     |
+| ------------------------------------------------------- | ----- | ------------------------------------------------------------------------- |
+| `DATABASE_URL`                                          | api   | Empty = embedded PGlite in `DATA_DIR`                                     |
+| `JWT_SECRET`                                            | api   | Required (>= 32 chars) in production; random ephemeral value in dev       |
+| `CORS_ORIGINS`                                          | api   | Defaults to the Vite dev server and Tauri webview origins                 |
+| `GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | api   | Optional provider adapters; a configured key does not verify model access |
+| `API_URL`                                               | admin | Base URL of the API, used server-side by the BFF                          |
 
 ## Auth model
 
@@ -74,14 +83,14 @@ See `services/api/.env.example`, `apps/admin/.env.example`, `apps/desktop/.env.e
 
 ## Model router
 
-`services/api/src/model-router` exposes a provider-agnostic interface with stubs for Gemini, GPT-6.2 Astra (`openai`) and Claude Opus 5.5 (`anthropic`), a per-task routing table with fallback, and key discovery from the environment. `generate` throws `ModelNotImplementedError`. `GET /v1/models/status` reports which providers have keys configured.
+`services/api/src/model-router` routes supported image and text requests through configured provider adapters. The Gemini and OpenAI image SDKs require Node.js 22 or newer. `GET /v1/models/status` reports which providers have keys configured, not whether a request would succeed.
 
 ## CI
 
-`.github/workflows/ci.yml`: lint, typecheck, test, build, a Postgres-backed migration/auth smoke test (`services/api/scripts/db-smoke.ts`), and a `cargo check` of the Tauri shell.
+`.github/workflows/ci.yml`: lint, typecheck, test, build, fresh and foundation-upgrade Postgres smoke checks, Python compute tests, and a Linux `cargo check` of the Tauri shell.
 
 ## Status
 
-Done: monorepo and tooling, CI, auth + access control + tests, admin portal, desktop shell (login, forced password change, empty workspace with a Three.js viewport), model-router stub.
-
-Not done: image generation, CAD/geometry, real model-provider calls, compute workers (`services/compute`), file/asset storage, desktop installers and code signing, email delivery of credentials, MFA. The Rust side of the Tauri shell is only checked in CI (not built in the original dev VM).
+- Photo measurements are **same-plane estimates**, not surveyed site dimensions. Image concepts and mockups are not to scale.
+- Shop checks are advisory: inspect rule provenance and which inputs were actually checked. A drawing for review, permit drafting or fabrication handoff is not a signed approval or a verified CNC cut path.
+- Cycles jobs use the configured private worker. They are not a durable queue across worker restarts. Signed production installers, offline grace, and deployment validation are separate from this local workflow.

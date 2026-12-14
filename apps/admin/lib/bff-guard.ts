@@ -5,6 +5,7 @@ const ALLOWED = [
   /^v1\/auth\/change-password$/,
   /^v1\/projects(\/|$)/,
   /^v1\/models\/status$/,
+  /^v1\/kb(\/|$)/,
 ];
 
 export function isAllowedPath(path: string): boolean {

@@ -20,11 +20,26 @@ interface AuthState {
   authed: <T>(fn: (token: string) => Promise<T>) => Promise<T>;
 }
 
-let refreshInFlight: Promise<TokenPair> | null = null;
-
 export const useAuth = create<AuthState>((set, get) => {
-  const apply = async (pair: TokenPair) => {
-    await secureStore.set(REFRESH_TOKEN_KEY, pair.refreshToken);
+  let epoch = 0;
+  let writes = Promise.resolve();
+  let refreshInFlight: { epoch: number; promise: Promise<TokenPair> } | undefined;
+  const serialize = (operation: () => Promise<void>) => {
+    const write = writes.then(operation);
+    writes = write.catch(() => undefined);
+    return write;
+  };
+  const expired = () => new ApiRequestError(401, 'unauthorized', 'Not signed in');
+
+  const apply = async (pair: TokenPair, expected: number) => {
+    await serialize(async () => {
+      if (epoch === expected) await secureStore.set(REFRESH_TOKEN_KEY, pair.refreshToken);
+    });
+    if (epoch !== expected) {
+      // A late rotation may have invalidated the token logout initially read.
+      void authApi.logout(pair.refreshToken).catch(() => undefined);
+      throw expired();
+    }
     set({
       user: pair.user,
       accessToken: pair.accessToken,
@@ -34,22 +49,33 @@ export const useAuth = create<AuthState>((set, get) => {
   };
 
   const clear = async (error: string | null = null) => {
-    await secureStore.remove(REFRESH_TOKEN_KEY);
+    const cleared = ++epoch;
     set({ user: null, accessToken: null, status: 'signed-out', error });
+    try {
+      await serialize(() => secureStore.remove(REFRESH_TOKEN_KEY));
+    } catch {
+      if (epoch === cleared)
+        set({ error: 'Couldn’t remove the saved sign-in. Check your system keychain.' });
+    }
   };
 
   const refresh = async (): Promise<TokenPair> => {
     // Single-flight: concurrent refreshes would replay a rotated token and kill the session.
-    refreshInFlight ??= (async () => {
+    const expected = epoch;
+    if (refreshInFlight?.epoch === expected) return refreshInFlight.promise;
+    const promise = (async () => {
+      await writes;
+      if (epoch !== expected) throw expired();
       const stored = await secureStore.get(REFRESH_TOKEN_KEY);
-      if (!stored) throw new ApiRequestError(401, 'unauthorized', 'Not signed in');
+      if (!stored || epoch !== expected) throw expired();
       const pair = await authApi.refresh(stored);
-      await apply(pair);
+      await apply(pair, expected);
       return pair;
     })().finally(() => {
-      refreshInFlight = null;
+      if (refreshInFlight?.promise === promise) refreshInFlight = undefined;
     });
-    return refreshInFlight;
+    refreshInFlight = { epoch: expected, promise };
+    return promise;
   };
 
   return {
@@ -59,11 +85,24 @@ export const useAuth = create<AuthState>((set, get) => {
     error: null,
 
     async bootstrap() {
-      const stored = await secureStore.get(REFRESH_TOKEN_KEY);
+      const expected = epoch;
+      let stored: string | null;
+      try {
+        stored = await secureStore.get(REFRESH_TOKEN_KEY);
+      } catch {
+        if (epoch === expected)
+          set({
+            status: 'signed-out',
+            error: 'Couldn’t read the saved sign-in. Check your system keychain.',
+          });
+        return;
+      }
+      if (epoch !== expected) return;
       if (!stored) return set({ status: 'signed-out' });
       try {
         await refresh();
       } catch (e) {
+        if (epoch !== expected) return;
         if (e instanceof NetworkError) {
           // Offline-grace entitlements are not implemented yet: require a live check.
           set({ status: 'signed-out', error: e.message });
@@ -74,24 +113,28 @@ export const useAuth = create<AuthState>((set, get) => {
     },
 
     async login(email, password) {
+      const expected = ++epoch;
       try {
-        await apply(await authApi.login(email, password));
+        await apply(await authApi.login(email, password), expected);
       } catch (e) {
-        set({ error: e instanceof Error ? e.message : 'Sign-in failed' });
+        if (epoch === expected) set({ error: e instanceof Error ? e.message : 'Sign-in failed' });
         throw e;
       }
     },
 
     async changePassword(currentPassword, newPassword) {
+      const expected = epoch;
       await get().authed((token) => authApi.changePassword(token, currentPassword, newPassword));
       const user = get().user;
-      if (user) set({ user: { ...user, mustChangePassword: false }, status: 'signed-in' });
+      if (user && epoch === expected)
+        set({ user: { ...user, mustChangePassword: false }, status: 'signed-in' });
     },
 
     async logout() {
-      const stored = await secureStore.get(REFRESH_TOKEN_KEY);
-      if (stored) await authApi.logout(stored).catch(() => undefined);
+      const stored = writes.then(() => secureStore.get(REFRESH_TOKEN_KEY)).catch(() => null);
       await clear();
+      const token = await stored;
+      if (token) await authApi.logout(token).catch(() => undefined);
     },
 
     async getAccessToken() {
@@ -101,15 +144,28 @@ export const useAuth = create<AuthState>((set, get) => {
     },
 
     async authed(fn) {
+      const expected = epoch;
       try {
-        return await fn(await get().getAccessToken());
+        const token = await get().getAccessToken();
+        if (epoch !== expected) throw expired();
+        const result = await fn(token);
+        if (epoch !== expected) throw expired();
+        return result;
       } catch (e) {
-        if (!(e instanceof ApiRequestError) || e.status !== 401) throw e;
+        if (epoch !== expected || !(e instanceof ApiRequestError) || e.status !== 401) throw e;
         set({ accessToken: null });
         try {
-          return await fn((await refresh()).accessToken);
+          const pair = await refresh();
+          if (epoch !== expected) throw expired();
+          const result = await fn(pair.accessToken);
+          if (epoch !== expected) throw expired();
+          return result;
         } catch (e2) {
-          if (e2 instanceof ApiRequestError && (e2.status === 401 || e2.status === 403)) {
+          if (
+            epoch === expected &&
+            e2 instanceof ApiRequestError &&
+            (e2.status === 401 || e2.status === 403)
+          ) {
             await clear('Your session has ended. Please sign in again.');
           }
           throw e2;

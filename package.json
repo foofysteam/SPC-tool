@@ -5,7 +5,7 @@
   "description": "SpaceCrafter image studio monorepo",
   "packageManager": "pnpm@10.33.4",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "dev:api": "pnpm --filter @spc/api dev",
