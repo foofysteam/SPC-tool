@@ -21,6 +21,8 @@ import { StudioFilePicker } from '../components/StudioFilePicker';
 import { draftScrews, GaugeField, readScrews, ScrewFields } from '../components/studio/SpecFields';
 import { ViewportBoundary } from '../components/ViewportBoundary';
 import { ApiRequestError, assetsApi, conceptsApi, dfmApi, kbApi } from '../lib/api';
+import { API_URL } from '../lib/config';
+import { useIncludedReferences } from '../lib/use-included-references';
 import { useAuth } from '../state/auth';
 import './concepts.css';
 
@@ -98,6 +100,11 @@ function accepts(kind: UploadKind, mimeType: string) {
   return kind === 'brand_pdf' ? mimeType === 'application/pdf' : IMAGE_TYPES.includes(mimeType);
 }
 
+function briefPages(asset: AssetDto) {
+  const pdf = asset.metadata?.pdf;
+  return pdf?.brief && pdf.selectedPages.length <= MAX_CONCEPT_PDF_PAGES ? pdf.selectedPages : [];
+}
+
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -124,6 +131,9 @@ function userError(error: unknown, fallback: string) {
     if (error.status === 413) return 'This file is too large for direct upload.';
     if (error.code === 'invalid_dimension_source') {
       return 'The saved photo estimate has changed. Refresh references, then apply the estimate again or keep manual dimensions.';
+    }
+    if (error.code === 'invalid_reference_asset') {
+      return 'An included reference is unavailable. Refresh references and review your selection.';
     }
   }
   return fallback;
@@ -230,10 +240,17 @@ export interface ConceptWorkspaceProps {
 
 /** Project chrome and navigation belong to the caller. The key isolates all transient requests/drafts. */
 export function ConceptWorkspace(props: ConceptWorkspaceProps) {
-  return <ProjectConcepts key={props.projectId} {...props} />;
+  const userId = useAuth((state) => state.user?.id);
+  if (!userId) return null;
+  const scope = JSON.stringify([API_URL, userId, props.project.orgId, props.projectId]);
+  return <ProjectConcepts key={scope} {...props} selectionKey={`spc.references.v1:${scope}`} />;
 }
 
-function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
+function ProjectConcepts({
+  projectId,
+  project,
+  selectionKey,
+}: ConceptWorkspaceProps & { selectionKey: string }) {
   const authed = useAuth((state) => state.authed);
   const instanceId = useId();
   const [panel, setPanel] = useState<Panel>('concepts');
@@ -254,8 +271,6 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
 
   const [siteId, setSiteId] = useState('');
   const [pdfId, setPdfId] = useState('');
-  const [logoIds, setLogoIds] = useState<string[]>([]);
-  const [styleIds, setStyleIds] = useState<string[]>([]);
   const [referenceBusy, setReferenceBusy] = useState<UploadKind | 'calibrate' | 'extract' | null>(
     null,
   );
@@ -327,7 +342,11 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     authed((token) => assetsApi.list(token, projectId))
       .then(({ assets }) => {
         if (!ignore) {
-          setAssets(assets.filter((asset) => asset.projectId === projectId));
+          setAssets(
+            assets.filter(
+              (asset) => asset.projectId === projectId && asset.orgId === project.orgId,
+            ),
+          );
           setLinksRevision((n) => n + 1);
         }
       })
@@ -343,7 +362,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     return () => {
       ignore = true;
     };
-  }, [authed, projectId, assetAttempt]);
+  }, [authed, projectId, project.orgId, assetAttempt]);
 
   useEffect(() => {
     let ignore = false;
@@ -371,18 +390,23 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
   const references = (assets ?? []).filter(
     (a) => isUploadKind(a.kind) && a.status === 'ready' && accepts(a.kind, a.mimeType),
   );
+  const selection = useIncludedReferences(
+    selectionKey,
+    assets && references.filter((a) => a.kind !== 'brand_pdf' || briefPages(a).length > 0),
+  );
   const photos = references.filter((a) => a.kind === 'site_photo');
   const pdfs = references.filter((a) => a.kind === 'brand_pdf');
-  const site = photos.find((a) => a.id === siteId) ?? photos[0];
-  const pdf = pdfs.find((a) => a.id === pdfId) ?? pdfs[0];
-  const pdfBrief = pdf?.metadata?.pdf;
-  const pdfPages =
-    pdfBrief && pdfBrief.selectedPages.length <= MAX_CONCEPT_PDF_PAGES && pdfBrief.brief
-      ? pdfBrief.selectedPages
-      : [];
-  const activeLogoIds = logoIds.filter((id) => references.some((a) => a.id === id));
-  const activeStyleIds = styleIds.filter((id) => references.some((a) => a.id === id));
-  const referenceLocked = assetsLoading || referenceBusy !== null;
+  const [photoChoice] = selection.ids('site_photo');
+  const [pdfChoice] = selection.ids('brand_pdf');
+  const includedPhoto = photos.find((a) => a.id === photoChoice);
+  const includedPdf = pdfs.find((a) => a.id === pdfChoice);
+  // The preview may open the first available file. It never selects it for a prompt.
+  const site = photos.find((a) => a.id === siteId) ?? includedPhoto ?? photos[0];
+  const pdf = pdfs.find((a) => a.id === pdfId) ?? includedPdf ?? pdfs[0];
+  const pdfPages = includedPdf ? briefPages(includedPdf) : [];
+  const activeLogoIds = selection.ids('brand_logo');
+  const activeStyleIds = selection.ids('style_ref');
+  const referenceLocked = assetsLoading || !!assetError || referenceBusy !== null;
 
   const catalog = kb?.catalog;
   const archetype =
@@ -429,8 +453,8 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     screws.success;
   const staleEstimate =
     !!adopted &&
-    (site?.id !== adopted.assetId ||
-      site.metadata?.calibration?.calibratedAt !== adopted.calibration.calibratedAt);
+    (includedPhoto?.id !== adopted.assetId ||
+      includedPhoto.metadata?.calibration?.calibratedAt !== adopted.calibration.calibratedAt);
   const dimensionProvenance: DimensionSource = adopted
     ? { kind: 'photo_calibration', calibratedAt: adopted.calibration.calibratedAt }
     : { kind: 'manual' };
@@ -440,8 +464,8 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     prompt: prompt.trim(),
     preferredProvider,
     aspectRatio,
-    sitePhotoAssetId: site?.id,
-    brandPdfAssetId: pdfPages.length ? pdf?.id : undefined,
+    sitePhotoAssetId: includedPhoto?.id,
+    brandPdfAssetId: includedPdf?.id,
     selectedPdfPages: pdfPages,
     brandLogoAssetIds: activeLogoIds,
     styleRefAssetIds: activeStyleIds,
@@ -459,8 +483,8 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
   const outputStamp = JSON.stringify([
     request,
     checkStamp,
-    site?.metadata?.calibration?.calibratedAt,
-    pdfBrief?.ingestedAt,
+    includedPhoto?.metadata?.calibration?.calibratedAt,
+    includedPdf?.metadata?.pdf?.ingestedAt,
   ]);
   const currentCheck = check?.stamp === checkStamp && check.version === kb?.version ? check : null;
   const canGenerate =
@@ -546,17 +570,18 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
           dataBase64,
         }),
       );
-      if (asset.projectId !== projectId || asset.kind !== kind || asset.status !== 'ready') {
+      if (
+        asset.projectId !== projectId ||
+        asset.orgId !== project.orgId ||
+        asset.kind !== kind ||
+        asset.status !== 'ready'
+      ) {
         throw new Error('Reference was not marked ready');
       }
       setAssets((prev) => upsert(prev ?? [], [asset]));
       setReferenceNotice(`${asset.filename} uploaded.`);
       if (kind === 'site_photo') setSiteId(asset.id);
       if (kind === 'brand_pdf') setPdfId(asset.id);
-      if (kind === 'brand_logo')
-        setLogoIds((prev) => (prev.length < 4 ? [...prev, asset.id] : prev));
-      if (kind === 'style_ref')
-        setStyleIds((prev) => (prev.length < 4 ? [...prev, asset.id] : prev));
     } catch (error) {
       setUploadFailure({
         kind,
@@ -576,7 +601,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     try {
       const res = await authed((token) => assetsApi.calibrate(token, projectId, assetId, value));
       const fresh = [res.asset, res.artifacts.svgAsset, res.artifacts.dxfAsset].filter(
-        (a): a is AssetDto => !!a && a.projectId === projectId,
+        (a): a is AssetDto => !!a && a.projectId === projectId && a.orgId === project.orgId,
       );
       setAssets((prev) => upsert(prev ?? [], fresh));
     } finally {
@@ -593,7 +618,13 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
           synthesizeBrief,
         }),
       );
-      if (asset.projectId !== projectId) throw new Error('Invalid project reference');
+      if (
+        asset.projectId !== projectId ||
+        asset.orgId !== project.orgId ||
+        asset.id !== assetId ||
+        asset.kind !== 'brand_pdf'
+      )
+        throw new Error('Invalid project reference');
       setAssets((prev) => upsert(prev ?? [], [{ ...asset, metadata: { ...asset.metadata, pdf } }]));
       return pdf.selectedPages;
     } finally {
@@ -638,6 +669,9 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     } catch (error) {
       const missingProvider =
         error instanceof ApiRequestError && error.code === 'model_not_configured';
+      if (error instanceof ApiRequestError && error.code === 'invalid_reference_asset') {
+        refreshAssets();
+      }
       if (error instanceof ApiRequestError && error.concept) saveResult(error.concept);
       setGenerationError({
         compileOnly,
@@ -683,6 +717,23 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
       hidden: panel !== key,
       className: 'concepts-panel',
     };
+  }
+
+  function includeControl(asset: AssetDto, label = 'Include') {
+    if (!isUploadKind(asset.kind)) return null;
+    if (asset.kind === 'brand_pdf' && !briefPages(asset).length) return null;
+    const choice = selection.control(asset.id, asset.kind);
+    return (
+      <label className="chip-check">
+        <input
+          type="checkbox"
+          checked={choice.checked}
+          disabled={referenceLocked || choice.full}
+          onChange={(event) => choice.setChecked(event.currentTarget.checked)}
+        />{' '}
+        {label} <span className="concepts-sr">{asset.filename}</span>
+      </label>
+    );
   }
 
   if (unavailable) {
@@ -874,6 +925,10 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                 <p className="small muted">
                   Private to this project. PNG, JPEG, WebP or PDF, up to {MAX_UPLOAD_MIB} MiB each.
                 </p>
+                <p className="small muted">
+                  Choose Include to use up to 4 logos, 4 styles, 1 site photo and 1 extracted PDF
+                  brief. Choices are saved for you on this device.
+                </p>
               </div>
               {assetsLoading && (
                 <p role="status" className="concepts-state">
@@ -922,8 +977,6 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                   )
                   .map((a) => {
                     const ready = references.some((ref) => ref.id === a.id);
-                    const group = a.kind === 'brand_logo' ? logoIds : styleIds;
-                    const setGroup = a.kind === 'brand_logo' ? setLogoIds : setStyleIds;
                     const reviewDrawing =
                       a.kind === 'true_scale_svg' || a.kind === 'true_scale_dxf';
                     return (
@@ -960,23 +1013,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                             Open PDF pages
                           </button>
                         )}
-                        {ready && (a.kind === 'brand_logo' || a.kind === 'style_ref') && (
-                          <label className="chip-check">
-                            <input
-                              type="checkbox"
-                              checked={group.includes(a.id)}
-                              disabled={group.length >= 4 && !group.includes(a.id)}
-                              onChange={(e) =>
-                                setGroup(
-                                  e.currentTarget.checked
-                                    ? [...group, a.id]
-                                    : group.filter((id) => id !== a.id),
-                                )
-                              }
-                            />{' '}
-                            Include <span className="concepts-sr">{a.filename}</span>
-                          </label>
-                        )}
+                        {ready && includeControl(a)}
                         {reviewDrawing && a.signedUrl && (
                           <a
                             className="btn ghost small-btn"
@@ -1031,6 +1068,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                       ))}
                     </select>
                   </label>
+                  {includeControl(site, 'Include this photo in the draft')}
                   <ScaleCalibrator
                     key={site.id}
                     asset={site}
@@ -1045,6 +1083,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                     onRefresh={refreshAssets}
                     onUseEstimate={(calibration) => {
                       if (!calibration.targetArtifactMm) return;
+                      selection.control(site.id, 'site_photo').setChecked(true);
                       setDimensions((prev) => ({
                         ...prev,
                         width: String(calibration.targetArtifactMm!.widthMm),
@@ -1086,6 +1125,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                       ))}
                     </select>
                   </label>
+                  {includeControl(pdf, 'Include the saved brief in the draft')}
                   <PdfIngestPanel
                     key={pdf.id}
                     pdfAsset={pdf}
@@ -1190,13 +1230,26 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                 </label>
               </div>
             </details>
-            <p className="muted small">
-              {site ? site.filename : 'No site photo'} · {activeLogoIds.length} logo ·{' '}
-              {activeStyleIds.length} style ·{' '}
-              {pdfPages.length
-                ? `PDF pages ${pdfPages.join(', ')}`
-                : 'No extracted PDF brief in use'}
+            <p className="muted small" role="status">
+              {assetsLoading ? (
+                'Checking project references…'
+              ) : (
+                <>
+                  {includedPhoto?.filename ?? 'No site photo'} · {activeLogoIds.length} logo ·{' '}
+                  {activeStyleIds.length} style ·{' '}
+                  {includedPdf
+                    ? `${includedPdf.filename} pages ${pdfPages.join(', ')}`
+                    : 'No extracted PDF brief in use'}
+                </>
+              )}
             </p>
+            {selection.warning && (
+              <Message
+                text={selection.warning}
+                action="Review references"
+                onAction={() => openPanel('references')}
+              />
+            )}
             <div className="concepts-actions">
               <button
                 className="btn ghost"
@@ -1243,7 +1296,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
             {request.prompt.length < 3 && (
               <p className="muted small">Enter at least three characters in the design prompt.</p>
             )}
-            {assetError && !assets && (
+            {assetError && (
               <Message
                 text="Load project references before compiling or generating."
                 onAction={refreshAssets}

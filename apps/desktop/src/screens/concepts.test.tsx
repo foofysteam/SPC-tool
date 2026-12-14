@@ -81,6 +81,225 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+const style = fixtureAsset('style', 'style_ref', 'Direction.png');
+const logo = fixtureAsset('logo', 'brand_logo', 'Mark.png');
+const refs = () => screen.getByRole('tab', { name: 'References' });
+const include = (asset: AssetDto) =>
+  screen.findByRole('checkbox', { name: `Include ${asset.filename}` });
+
+function mockCompiles(assets: AssetDto[], upload?: AssetDto) {
+  const requests: Record<string, unknown>[] = [];
+  mockProject(assets, (url, body) => {
+    if (upload && url.endsWith('/assets') && body.kind === upload.kind) {
+      assets.push(upload);
+      return json({ asset: upload }, 201);
+    }
+    if (!url.endsWith('/concepts/generate')) return;
+    requests.push(body);
+    return json({
+      concept: {
+        id: `c${requests.length}`,
+        projectId: url.split('/').at(-3),
+        status: 'compiled_only',
+        prompt: body.prompt,
+        compiledPrompt: 'Test draft',
+        dfmReport: report,
+      },
+    });
+  });
+  return requests;
+}
+
+it('restores only explicit Include choices before the first compile and persists an empty selection', async () => {
+  const user = userEvent.setup();
+  const other = fixtureAsset('other', 'style_ref', 'Other.png');
+  const requests = mockCompiles([logo, other, photo], style);
+  const first = render(view);
+  await user.click(refs());
+  await user.upload(
+    screen.getByLabelText('Upload style reference'),
+    new File(['png'], style.filename, { type: 'image/png' }),
+  );
+  const checkbox = await include(style);
+  expect(checkbox).not.toBeChecked();
+  checkbox.focus();
+  await user.keyboard(' ');
+  await user.click(await include(logo));
+  await user.click(await include(logo));
+  expect(screen.getByText(/0 logo · 1 style/)).toBeVisible();
+  expect(requests).toHaveLength(0);
+  first.unmount();
+
+  const reopened = render(view);
+  await user.click(refs());
+  expect(await include(style)).toBeChecked();
+  expect(await include(logo)).not.toBeChecked();
+  expect(await include(other)).not.toBeChecked();
+  await user.click(screen.getByRole('button', { name: 'Compile Prompt' }));
+  expect(requests[0]).toMatchObject({
+    compileOnly: true,
+    styleRefAssetIds: [style.id],
+    brandLogoAssetIds: [],
+  });
+  expect(requests[0]).not.toHaveProperty('sitePhotoAssetId');
+  await user.click(refs());
+  await user.click(await include(style));
+  reopened.unmount();
+
+  render(view);
+  await user.click(refs());
+  expect(await include(style)).not.toBeChecked();
+  await user.click(screen.getByRole('button', { name: 'Compile Prompt' }));
+  expect(requests[1]).toMatchObject({ styleRefAssetIds: [], brandLogoAssetIds: [] });
+});
+
+it('isolates reference drafts across projects and accounts including a shared project', async () => {
+  const user = userEvent.setup();
+  const annex = { ...logo, id: 'annex', filename: 'Annex.png', projectId: 'p2' };
+  const requests = mockCompiles([style, annex, logo]);
+  const { rerender } = render(view);
+  await user.click(refs());
+  await user.click(await include(style));
+  rerender(<ConceptWorkspace projectId="p2" project={{ ...project, id: 'p2' }} />);
+  await user.click(refs());
+  await user.click(await include(annex));
+  await user.click(screen.getByRole('button', { name: 'Compile Prompt' }));
+  expect(requests[0]).toMatchObject({ styleRefAssetIds: [], brandLogoAssetIds: [annex.id] });
+  rerender(view);
+  await user.click(refs());
+  expect(await include(style)).toBeChecked();
+  const first = useAuth.getState().user!;
+  act(() => useAuth.setState({ user: { ...first, id: 'u2' } }));
+  await user.click(refs());
+  expect(await include(style)).not.toBeChecked();
+  await user.click(await include(logo));
+  await user.click(screen.getByRole('button', { name: 'Compile Prompt' }));
+  expect(requests[1]).toMatchObject({ styleRefAssetIds: [], brandLogoAssetIds: [logo.id] });
+  act(() => useAuth.setState({ user: first }));
+  await user.click(refs());
+  expect(await include(logo)).not.toBeChecked();
+  await user.click(screen.getByRole('button', { name: 'Compile Prompt' }));
+  expect(requests[2]).toMatchObject({ styleRefAssetIds: [style.id], brandLogoAssetIds: [] });
+});
+
+it('prunes deleted, wrong-kind and non-ready IDs only after a successful load, freeing the four-style limit', async () => {
+  const user = userEvent.setup();
+  const makeStyle = (id: string) => fixtureAsset(id, 'style_ref', `${id}.png`);
+  const deleted = makeStyle('deleted');
+  const changed = makeStyle('changed');
+  const failed = makeStyle('failed');
+  const kept = makeStyle('kept');
+  const spare = makeStyle('spare');
+  const styles = [deleted, changed, failed, kept, spare];
+  mockProject(styles);
+  const first = render(view);
+  await user.click(refs());
+  for (const asset of [deleted, changed, failed, kept]) await user.click(await include(asset));
+  expect(await include(spare)).toBeDisabled();
+  first.unmount();
+  mockProject([], (url) => (url.endsWith('/assets') ? json({}, 503) : undefined));
+  const retry = render(view);
+  await screen.findByText('Load project references before compiling or generating.');
+  expect(screen.getByRole('button', { name: 'Compile Prompt' })).toBeDisabled();
+  retry.unmount();
+  const requests = mockCompiles([
+    { ...changed, kind: 'brand_logo' },
+    { ...failed, status: 'failed' },
+    kept,
+    spare,
+  ]);
+  const restored = render(view);
+  await user.click(refs());
+  expect(await screen.findByText(/included references are no longer available/i)).toBeVisible();
+  expect(await include(changed)).not.toBeChecked();
+  expect(await include(kept)).toBeChecked();
+  await user.click(await include(spare));
+  await user.click(screen.getByRole('button', { name: 'Compile Prompt' }));
+  expect(requests[0]).toMatchObject({
+    styleRefAssetIds: [kept.id, spare.id],
+    brandLogoAssetIds: [],
+  });
+  restored.unmount();
+  mockProject(styles);
+  render(view);
+  await user.click(refs());
+  expect(await include(deleted)).not.toBeChecked();
+  expect(await include(failed)).not.toBeChecked();
+  expect(await include(changed)).not.toBeChecked();
+});
+
+it('never substitutes a previewed site photo or extracted PDF for a chosen reference', async () => {
+  const user = userEvent.setup();
+  const side = { ...photo, id: 'side', filename: 'Side.png' };
+  const book = {
+    ...pdf,
+    metadata: {
+      pdf: {
+        pageCount: 3,
+        selectedPages: [2],
+        pages: [],
+        workerEngine: 'PDFium',
+        ingestedAt: '',
+        brief: {
+          summary: 'Brief',
+          extractedBy: 'test',
+          colorsHex: [],
+          typography: [],
+          dimensionsMentioned: [],
+          materialCues: [],
+        },
+      },
+    },
+  };
+  const requests = mockCompiles([photo, side, book]);
+  const first = render(view);
+  await user.click(refs());
+  expect(await include(photo)).not.toBeChecked();
+  expect(await include(book)).not.toBeChecked();
+  await user.click(await include(side));
+  await user.click(await include(book));
+  first.unmount();
+  render(view);
+  await user.click(screen.getByRole('tab', { name: 'Site scale' }));
+  const preview = await screen.findByRole('combobox', { name: 'Site photo' });
+  await user.selectOptions(preview, photo.id);
+  await user.click(screen.getByRole('button', { name: 'Compile Prompt' }));
+  expect(requests[0]).toMatchObject({
+    sitePhotoAssetId: side.id,
+    brandPdfAssetId: book.id,
+    selectedPdfPages: [2],
+  });
+  await user.click(refs());
+  await user.click(await include(side));
+  await user.click(await include(book));
+  await user.click(screen.getByRole('button', { name: 'Compile Prompt' }));
+  expect(requests[1]).not.toHaveProperty('sitePhotoAssetId');
+  expect(requests[1]).not.toHaveProperty('brandPdfAssetId');
+  expect(requests[1]?.selectedPdfPages).toEqual([]);
+});
+
+it('warns when the device cannot save an exclusion and does not restore the old selection', async () => {
+  const user = userEvent.setup();
+  mockProject([style]);
+  const first = render(view);
+  await user.click(refs());
+  await user.click(await include(style));
+  const write = vi.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+    throw new DOMException('Quota exceeded', 'QuotaExceededError');
+  });
+  try {
+    await user.click(await include(style));
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not save references');
+    expect(await include(style)).not.toBeChecked();
+  } finally {
+    write.mockRestore();
+  }
+  first.unmount();
+  render(view);
+  await user.click(refs());
+  expect(await include(style)).not.toBeChecked();
+});
+
 it('provides a keyboard route from the empty gallery to the draft', async () => {
   const user = userEvent.setup();
   mockProject();

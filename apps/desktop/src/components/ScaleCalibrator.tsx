@@ -420,7 +420,7 @@ export function ScaleCalibrator({
                 }
                 onClick={() => onUseEstimate(saved)}
               >
-                Use estimate
+                Use estimate &amp; include photo
               </button>
             </div>
           )}
