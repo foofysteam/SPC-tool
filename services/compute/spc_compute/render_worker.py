@@ -93,6 +93,9 @@ class RenderJobManager:
         backdrop_color: str,
     ) -> str:
         h = hashlib.sha256()
+        # Changes to axis conversion, framing or shading invalidate older PNGs
+        # even when the STEP, tessellation and camera preset are identical.
+        h.update(Path(__file__).with_name("blender_cycles.py").read_bytes())
         h.update(glb_path.read_bytes())
         h.update(
             json.dumps(

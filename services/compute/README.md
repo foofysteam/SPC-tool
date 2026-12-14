@@ -9,6 +9,12 @@ Python compute worker for SpaceCrafter Studio:
 - `spc_compute/dfm.py` & `materials.py`: starter CAD materials and advisory DFM checks.
 - `spc_compute/server.py`: FastAPI HTTP worker consumed by `services/api`.
 
+## Geometry and review notes
+
+Studio GLBs store the STEP coordinate frame in metres: X right, Y depth, Z up. Front is viewed from −Y, looking towards +Y. The desktop rotates this frame into Three.js; Cycles undoes Blender’s automatic glTF Y-up conversion on the imported hierarchy before positioning the camera. Submit a new job to regenerate a legacy render; saved PNGs are historical artifacts, not modified in place.
+
+`part_spec` edits stay in the API's revision history, separate from `material_swap` appearance and the geometry operations above. The API supplies `partSchedule` and `modelRevision` to sheet export. Stock, thickness, and screw entries are review notes, not fitted hardware, new holes or measured geometry. PDF and SVG display up to eight rows; larger or abbreviated schedules are marked partial. Consult the saved Studio parts list for the complete specification.
+
 ## Running locally
 
 ```bash

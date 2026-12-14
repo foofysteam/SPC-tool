@@ -151,9 +151,19 @@ def main() -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
 
-    # Import GLB
+    # Studio GLBs retain OCCT metres in X-right, Y-depth, Z-up coordinates.
+    # Blender automatically converts glTF's conventional Y-up to Z-up during
+    # import. Undo that conversion ONCE per root (often an empty assembly node),
+    # preserving child transforms and the orientation used by the HLR drawings.
     bpy.ops.import_scene.gltf(filepath=glb_path)
     imported_meshes = [o for o in scene.objects if o.type == "MESH"]
+    if not imported_meshes:
+        raise ValueError("Studio GLB has no renderable geometry")
+    roots = [obj for obj in scene.objects if obj.parent is None]
+    restore_cad_axes = mathutils.Matrix.Rotation(-math.pi / 2, 4, "X")
+    for root in roots:
+        root.matrix_world = restore_cad_axes @ root.matrix_world
+    bpy.context.view_layer.update()
 
     # Map node names (part_0__part_0_face_0) to calibrated Cycles shaders
     built_mats: dict[tuple[str, str | None], Any] = {}
@@ -174,9 +184,8 @@ def main() -> None:
     # Center model in X/Y and sit bottom at Z=0
     bmin, bmax, diag = _scene_bounds(bpy, mathutils, imported_meshes)
     center_xy = mathutils.Vector(((bmin.x + bmax.x) / 2.0, (bmin.y + bmax.y) / 2.0, bmin.z))
-    for obj in imported_meshes:
-        if obj.parent is None:
-            obj.location -= center_xy
+    for root in roots:
+        root.location -= center_xy
     bpy.context.view_layer.update()
     bmin, bmax, diag = _scene_bounds(bpy, mathutils, imported_meshes)
     target = (bmin + bmax) / 2.0
@@ -287,8 +296,9 @@ def main() -> None:
 
     if preset == "front_ortho":
         cam_data.type = "ORTHO"
-        cam_data.ortho_scale = max((bmax.x - bmin.x), (bmax.z - bmin.z)) * 1.35
-        cam_pos = mathutils.Vector((target.x, -d * 2.5, target.z))
+        cam_data.sensor_fit = "HORIZONTAL"
+        cam_data.ortho_scale = max(bmax.x - bmin.x, (bmax.z - bmin.z) * width / height) * 1.35
+        cam_pos = target + mathutils.Vector((0, -d * 2.5, 0))
     elif preset == "detail_closeup":
         cam_data.lens = 85.0
         cam_pos = mathutils.Vector((target.x + d * 0.65, target.y - d * 0.85, target.z + d * 0.38))
@@ -300,8 +310,24 @@ def main() -> None:
         cam_data.lens = 50.0
         cam_pos = mathutils.Vector((target.x + d * 1.15, target.y - d * 1.35, target.z + d * 0.65))
 
+    rotation = (target - cam_pos).to_track_quat("-Z", "Y")
+    if preset in ("hero_three_quarter", "transparent_png", "wall_backdrop"):
+        # Fit the full projected volume, including the nearer corners, without
+        # changing camera direction. Detail close-ups are intentionally cropped.
+        cam_data.sensor_fit = "HORIZONTAL"
+        tan_x = cam_data.sensor_width / (2 * cam_data.lens)
+        tan_y = tan_x * height / width
+        distance = (cam_pos - target).length
+        inverse = rotation.inverted()
+        for x in (bmin.x, bmax.x):
+            for y in (bmin.y, bmax.y):
+                for z in (bmin.z, bmax.z):
+                    corner = inverse @ (mathutils.Vector((x, y, z)) - target)
+                    distance = max(distance, corner.z + 1.12 * max(abs(corner.x) / tan_x, abs(corner.y) / tan_y))
+        cam_pos = target + (cam_pos - target).normalized() * distance
     cam_obj.location = cam_pos
-    cam_obj.rotation_euler = (target - cam_pos).to_track_quat("-Z", "Y").to_euler()
+    cam_obj.rotation_euler = rotation.to_euler()
+    cam_data.clip_end = max(cam_data.clip_end, (cam_pos - target).length + 10 * d)
 
     bpy.ops.render.render(write_still=True)
 
