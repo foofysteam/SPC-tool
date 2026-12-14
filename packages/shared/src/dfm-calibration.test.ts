@@ -1,9 +1,42 @@
 import { describe, expect, it } from 'vitest';
 import { computeScaleCalibration, generateTrueScaleDxf, generateTrueScaleSvg } from './calibration';
-import { filterCompatibleOptions, validateManufacturability } from './dfm';
+import {
+  compileDeterministicGroundedPrompt,
+  filterCompatibleOptions,
+  validateManufacturability,
+  type DfmCheckInput,
+} from './dfm';
 import { DEFAULT_KB_CATALOG } from './kb';
 
 describe('Knowledge Base & DFM validator', () => {
+  it('records screw requests as advisory, without deducing fit or placement from gauge', () => {
+    const input: DfmCheckInput = {
+      archetypeId: 'halo_channel_letter',
+      environment: 'indoor',
+      dimensionsMm: { width: 1200, height: 420, depth: 75 },
+      materialId: 'ss-304',
+      thicknessMm: 3,
+      finishId: 'brushed-metal',
+      processIds: ['general_fab'],
+    };
+    const check = (screws?: DfmCheckInput['screws']) =>
+      validateManufacturability(DEFAULT_KB_CATALOG, { ...input, screws });
+    expect(check()).toEqual(check({ mode: 'unspecified' }));
+    expect(check({ mode: 'none' })).toMatchObject({
+      status: 'pass',
+      compiledConstraintsSummary: expect.stringContaining('No screws'),
+    });
+
+    const screws = { mode: 'specified' as const, size: 'M3', lengthMm: 2, count: 4 };
+    const report = check(screws);
+    expect(report.status).toBe('pass_with_warnings');
+    expect(report.violations.map((v) => v.code)).toEqual(['SCREW_REVIEW_REQUIRED']);
+    const prompt = compileDeterministicGroundedPrompt({ ...input, screws, userPrompt: 'Sign' });
+    expect(prompt.compiledPrompt).toContain('4 × M3 · 2 mm long');
+    expect(prompt.compiledPrompt).toContain('Screw fit, retention and placement are unchecked');
+    expect(prompt.negativeConstraints).toContain('Do not infer fasteners');
+  });
+
   it('marks default shop specs with [PLACEHOLDER] notes', () => {
     expect(DEFAULT_KB_CATALOG.machines.cncRouter.placeholderSpec).toBe(true);
     expect(DEFAULT_KB_CATALOG.machines.cncRouter.specNote).toContain('[PLACEHOLDER');

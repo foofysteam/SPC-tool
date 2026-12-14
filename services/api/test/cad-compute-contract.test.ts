@@ -1,6 +1,6 @@
 import { inflateSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { updateOpsSchema } from '@spc/shared';
+import { updateOpsSchema, type SheetSnapshot } from '@spc/shared';
 import { HttpComputeClient } from '../src/compute-client';
 import { createTestEnv } from './helpers';
 
@@ -36,7 +36,26 @@ describe('CAD compute response validation', () => {
     }
   });
 
-  it('rejects a sheet response with different paper and mode from the request', async () => {
+  const snapshot: SheetSnapshot = {
+    modelRevision: 'a'.repeat(64),
+    partSchedule: [
+      {
+        partId: 'part_0',
+        name: 'Panel',
+        finish: 'satin brass',
+        stock: 'Aluminum',
+        thicknessMm: 2,
+        screws: { mode: 'none' },
+      },
+    ],
+  };
+
+  it.each([
+    ['wrong paper and mode', { paperSize: 'A3', sheetMode: 'permit' }],
+    ['legacy worker', { partSchedule: undefined, modelRevision: undefined }],
+    ['wrong CAD revision', { modelRevision: 'b'.repeat(64) }],
+    ['wrong stock', { partSchedule: [{ ...snapshot.partSchedule[0], stock: 'Steel' }] }],
+  ])('rejects sheet response: %s', async (_, mismatch) => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () =>
@@ -49,13 +68,15 @@ describe('CAD compute response validation', () => {
             artifactKind: 'scaled_drawing',
             scaleRatio: '1:4',
             units: 'mm',
-            paperSize: 'A3',
-            sheetMode: 'permit',
+            paperSize: 'A1',
+            sheetMode: 'fabrication',
             projection: 'first_angle',
             title: 'Sample',
             revision: 'D',
             bboxMm: [600, 12, 220],
             views: {},
+            ...snapshot,
+            ...mismatch,
           },
         }),
       ),
@@ -72,7 +93,8 @@ describe('CAD compute response validation', () => {
           projection: 'first_angle',
           title: 'Sample',
           revision: 'D',
-          includeIsometric: true,
+          includeIsometric: false,
+          ...snapshot,
         },
       ),
     ).rejects.toMatchObject({ status: 502, code: 'compute_invalid_response' });
@@ -128,7 +150,7 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
       const scaledMeta = scaled.json.session.metadata;
       expect(scaledMeta.bbox.size).toEqual([900, 18, 330]);
       const scaledFace = scaledMeta.parts[0].planarFaces[0];
-      const rebuilt = await env.api(adminToken, 'POST', `${sessionUrl}/ops`, {
+      const cut = await env.api(adminToken, 'POST', `${sessionUrl}/ops`, {
         expectedRevision: scaled.json.session.revisionId,
         ops: [
           ...scaled.json.session.ops,
@@ -145,7 +167,18 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
           },
         ],
       });
+      expect(cut.status, JSON.stringify(cut.json.error)).toBe(200);
+      const spec = {
+        stock: 'Aluminum 5052',
+        thicknessMm: 2.5,
+        screws: { mode: 'specified', size: 'M4', lengthMm: 16, count: 8 },
+      };
+      const rebuilt = await env.api(adminToken, 'POST', `${sessionUrl}/ops`, {
+        expectedRevision: cut.json.session.revisionId,
+        ops: [...cut.json.session.ops, { type: 'part_spec', partId: scaledFace.partId, spec }],
+      });
       expect(rebuilt.status, JSON.stringify(rebuilt.json.error)).toBe(200);
+      expect(rebuilt.json.session.metadata.parts).toEqual(cut.json.session.metadata.parts);
       const volumeRemoved =
         scaledMeta.parts[0].volumeMm3 - rebuilt.json.session.metadata.parts[0].volumeMm3;
       expect(volumeRemoved).toBeCloseTo(200 * Math.PI, 1);
@@ -185,6 +218,8 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
           projection: 'first_angle',
         });
         expect(exported.json.meta).toMatchObject({
+          modelRevision: rebuilt.json.session.revisionId,
+          partSchedule: [expect.objectContaining({ partId: scaledFace.partId, ...spec })],
           format,
           paperSize: 'A1',
           sheetMode: 'fabrication',
@@ -227,6 +262,10 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
           }
         }
         expect(drawing).toContain('FABRICATION HANDOFF');
+        expect(drawing).toContain(`MODEL REV: ${rebuilt.json.session.revisionId.slice(0, 8)}`);
+        expect(drawing).toContain(spec.stock);
+        expect(drawing).toContain('2.5 mm');
+        expect(drawing).toContain('M4 x 16 mm / qty 8');
         expect(drawing).toContain('Offset Blind Hole');
         expect(drawing).toContain('REV: C7');
         expect(drawing).toContain('1ST ANGLE PROJECTION');
@@ -271,6 +310,8 @@ describe.skipIf(!workerUrl)('Fastify → live OCCT worker contract', () => {
       expect(shop.status, JSON.stringify(shop.json.error)).toBe(201);
       expect(shop.json.export.filename).toMatch(/-fabrication-model-space\.dxf$/);
       expect(shop.json.export.drawing).toMatchObject({
+        modelRevision: rebuilt.json.session.revisionId,
+        partSchedule: [expect.objectContaining({ partId: scaledFace.partId, ...spec })],
         artifactKind: 'model_space_projection',
         scaleRatio: '1:1',
         units: 'mm',

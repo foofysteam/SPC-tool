@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { CadOp, CadSessionDto, MaterialProfileDto } from '@spc/shared';
 import { MaterialsPanel } from './MaterialsPanel';
 import { OpsPanel } from './OpsPanel';
+import { PartSpecEditor, PartsSummary } from './PartSpecs';
 
 const face = (index: number) => ({
   faceId: `plate_face_${index}`,
@@ -98,6 +99,76 @@ async function enter(user: ReturnType<typeof userEvent.setup>, label: string, va
 }
 
 describe('CAD editor panels', () => {
+  it('distinguishes unfinished, screw-free and specified hardware without changing the finish', async () => {
+    const user = userEvent.setup();
+    const apply = vi.fn().mockResolvedValue(false);
+    const props = {
+      ...common,
+      part: common.session.metadata.parts[0]!,
+      onChoose: vi.fn(),
+      onApplyOps: apply,
+      onDirty: vi.fn(),
+    };
+    render(<PartSpecEditor {...props} />);
+    const save = screen.getByRole('button', { name: 'Save part specs' });
+    expect(save).toBeDisabled();
+    expect(screen.getByRole('radio', { name: 'Not specified' })).toBeChecked();
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Stock material' }), 'ss-304');
+    expect(save).toBeDisabled();
+    await enter(user, 'Stock thickness (mm)', '1.75');
+    await user.click(screen.getByRole('radio', { name: 'Specify' }));
+    await enter(user, 'Size / type', 'M4 pan head');
+    await enter(user, 'Length (mm)', '16');
+    await enter(user, 'Count', '1.5');
+    expect(save).toBeDisabled();
+    await enter(user, 'Count', '4');
+    await user.click(save);
+    expect(apply).toHaveBeenCalledWith([
+      {
+        type: 'part_spec',
+        partId: 'plate',
+        spec: {
+          stock: 'Stainless Steel 304',
+          thicknessMm: 1.75,
+          screws: { mode: 'specified', size: 'M4 pan head', count: 4, lengthMm: 16 },
+        },
+      },
+    ]);
+    expect(screen.getByRole('alert')).toHaveTextContent('Not saved');
+    expect(screen.getByRole('combobox', { name: 'Part' })).toBeDisabled();
+    await user.click(screen.getByRole('radio', { name: 'No screws' }));
+    await user.click(save);
+    expect(apply.mock.lastCall?.[0][0].spec.screws).toEqual({ mode: 'none' });
+    await user.click(screen.getByRole('button', { name: 'Discard' }));
+    expect(screen.getByRole('radio', { name: 'Not specified' })).toBeChecked();
+    expect(props.onDirty).toHaveBeenLastCalledWith(false);
+  });
+
+  it('reopens the latest per-part spec and exposes a read-only saved schedule', () => {
+    const session = makeSession([
+      {
+        type: 'part_spec',
+        partId: 'plate',
+        spec: { stock: 'Brass', thicknessMm: 3, screws: { mode: 'none' } },
+      },
+      {
+        type: 'part_spec',
+        partId: 'plate',
+        spec: {
+          stock: 'Brass C260',
+          thicknessMm: 1.25,
+          screws: { mode: 'specified', size: 'M5', lengthMm: 16, count: 6 },
+        },
+      },
+    ]);
+    render(<PartsSummary session={session} />);
+    const row = screen.getByRole('row', { name: /Wall-mounted/ });
+    expect(row).toHaveTextContent('Brass C260 · 1.25 mm');
+    expect(row).toHaveTextContent('6 × M5 · 16 mm long');
+    expect(row).toHaveTextContent('aluminium');
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+
   it('exposes every planar face in a labeled native selector', async () => {
     const user = userEvent.setup();
     const select = vi.fn();

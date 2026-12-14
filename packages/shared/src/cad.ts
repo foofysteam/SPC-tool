@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { fabricationSpecSchema, type FabricationSpec } from './fabrication';
 
 export interface MaterialProfileDto {
   id: string;
@@ -98,13 +99,30 @@ export const artworkOpSchema = z.object({
     .optional(),
 });
 
+export const partSpecOpSchema = z.strictObject({
+  id: z.string().min(1).max(64).optional(),
+  type: z.literal('part_spec'),
+  partId: z.string().min(1).max(128),
+  spec: fabricationSpecSchema,
+});
+
 export const cadOpSchema = z.discriminatedUnion('type', [
   scaleOpSchema,
   materialSwapOpSchema,
   cutoutOpSchema,
   artworkOpSchema,
+  partSpecOpSchema,
 ]);
 export type CadOp = z.infer<typeof cadOpSchema>;
+
+/** Each edit replaces the complete spec. Undo replays the remaining history. */
+export function partSpecsFor(ops: CadOp[]): Map<string, FabricationSpec> {
+  const specs = new Map<string, FabricationSpec>();
+  for (const op of ops) {
+    if (op.type === 'part_spec') specs.set(op.partId, op.spec);
+  }
+  return specs;
+}
 
 export const updateOpsSchema = z.object({
   ops: z
@@ -281,7 +299,22 @@ export const sheetExportRequestSchema = z.object({
 });
 export type SheetExportRequest = z.infer<typeof sheetExportRequestSchema>;
 
-export const sheetComputeMetadataSchema = z.object({
+// Only the API supplies these values, from the same revision as the STEP bytes.
+const sheetSnapshotSchema = z.object({
+  modelRevision: z.string().regex(/^[a-f0-9]{64}$/),
+  partSchedule: z
+    .array(
+      fabricationSpecSchema.safeExtend({
+        partId: z.string().min(1),
+        name: z.string().min(1),
+        finish: z.string().min(1),
+      }),
+    )
+    .min(1),
+});
+export type SheetSnapshot = z.infer<typeof sheetSnapshotSchema>;
+
+export const sheetComputeMetadataSchema = sheetSnapshotSchema.extend({
   contractVersion: z.literal(1),
   format: sheetExportFormatSchema,
   scaleRatio: z.string().regex(/^1:[1-9]\d*(\.\d+)?$/),
@@ -300,7 +333,10 @@ export const sheetComputeMetadataSchema = z.object({
   svgPreview: z.string().optional(),
 });
 
-export const persistedDrawingSchema = sheetComputeMetadataSchema.omit({ svgPreview: true });
+// Legacy drawing rows predate the schedule. New worker responses require both fields.
+export const persistedDrawingSchema = sheetComputeMetadataSchema
+  .omit({ svgPreview: true })
+  .partial({ modelRevision: true, partSchedule: true });
 export type PersistedDrawing = z.infer<typeof persistedDrawingSchema>;
 
 export interface CadExportDto {

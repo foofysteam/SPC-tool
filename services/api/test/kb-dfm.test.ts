@@ -52,22 +52,48 @@ describe('Knowledge Base & Manufacturability Validator Routes', () => {
     });
     expect(clientPutKb.status).toBe(403);
 
-    const clientDfm = await env.api(
-      client.tokens.accessToken,
-      'POST',
-      `/v1/projects/${proj.json.project.id}/dfm/validate`,
-      {
-        archetypeId: 'halo_channel_letter',
-        environment: 'outdoor',
-        dimensionsMm: { width: 1200, height: 400, depth: 50 },
-        materialId: 'ss-304',
-        thicknessMm: 1.5,
-        finishId: 'brushed-metal',
-        processIds: ['laser_fiber', 'channel_bender', 'paint_shop'],
-      },
-    );
+    const { api } = env;
+    const validate = (data: object) =>
+      api(
+        client.tokens.accessToken,
+        'POST',
+        `/v1/projects/${proj.json.project.id}/dfm/validate`,
+        data,
+      );
+    const shopSpec = {
+      archetypeId: 'halo_channel_letter',
+      environment: 'outdoor',
+      dimensionsMm: { width: 1200, height: 400, depth: 50 },
+      materialId: 'ss-304',
+      thicknessMm: 1.5,
+      finishId: 'brushed-metal',
+      processIds: ['laser_fiber', 'channel_bender', 'paint_shop'],
+    };
+    const clientDfm = await validate(shopSpec);
     expect(clientDfm.status).toBe(200);
     expect(clientDfm.json.report.status).toBe('pass');
+    expect(clientDfm.json.report.compiledConstraintsSummary).toContain('Screws not specified');
+
+    const checked = await validate({
+      ...shopSpec,
+      thicknessMm: 7.25,
+      screws: { mode: 'specified', size: 'M4', lengthMm: 16, count: 4 },
+    });
+    expect(checked.json.report).toMatchObject({
+      status: 'fail',
+      compiledConstraintsSummary: expect.stringContaining('4 × M4 · 16 mm long'),
+      violations: expect.arrayContaining([
+        expect.objectContaining({ code: 'NON_STANDARD_THICKNESS', severity: 'warning' }),
+        expect.objectContaining({ code: 'FIBER_SS_THICKNESS_EXCEEDED', severity: 'error' }),
+        expect.objectContaining({
+          code: 'SCREW_REVIEW_REQUIRED',
+          severity: 'warning',
+          message: expect.stringContaining('fit, retention and placement are unchecked'),
+        }),
+      ]),
+    });
+    expect((await validate({ ...shopSpec, thicknessMm: 1001 })).status).toBe(400);
+    expect((await validate({ ...shopSpec, screws: { mode: 'specified' } })).status).toBe(400);
 
     // Admin updates KB to version 2
     const updatedCatalog = structuredClone(DEFAULT_KB_CATALOG);

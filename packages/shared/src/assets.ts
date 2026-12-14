@@ -4,7 +4,8 @@ import {
   type ConceptDimensionSource,
   type ScaleCalibrationResult,
 } from './calibration';
-import type { DfmReport } from './dfm';
+import type { DfmCheckInput, DfmReport } from './dfm';
+import { screwSpecSchema, stockThicknessSchema } from './fabrication';
 import { SHOP_PROCESSES, type ShopProcessId } from './kb';
 import type { ModelProviderId } from './model-router';
 
@@ -142,7 +143,8 @@ export const generateConceptRequestSchema = z.object({
   archetypeId: z.string().min(1),
   environment: z.enum(['indoor', 'outdoor']),
   materialId: z.string().min(1),
-  thicknessMm: z.number().positive(),
+  thicknessMm: stockThicknessSchema,
+  screws: screwSpecSchema.optional(),
   finishId: z.string().min(1),
   ledModuleId: z.string().nullable().optional(),
   dimensionsMm: z.object({
@@ -187,6 +189,8 @@ export interface ConceptDto {
     brandPdfAssetId: string | null;
     selectedPdfPages: number[];
     processIds: ShopProcessId[];
+    /** Effective inputs used for DFM and generation; absent on older concepts. */
+    shopSpec?: DfmCheckInput;
     /** Optional when reading concepts recorded before dimension provenance was captured. */
     dimensionsMm?: GenerateConceptRequest['dimensionsMm'];
     dimensionSource?: ConceptDimensionSource;

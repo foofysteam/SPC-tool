@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { ConceptDimensionSource } from './calibration';
+import { formatScrews, screwSpecSchema, stockThicknessSchema, type ScrewSpec } from './fabrication';
 import {
   SHOP_PROCESSES,
   type KbArchetype,
@@ -19,7 +20,8 @@ export const dfmCheckInputSchema = z.object({
     depth: z.number().positive(),
   }),
   materialId: z.string().min(1),
-  thicknessMm: z.number().positive(),
+  thicknessMm: stockThicknessSchema,
+  screws: screwSpecSchema.optional(),
   finishId: z.string().min(1),
   processIds: z.array(z.enum(SHOP_PROCESSES)).min(1),
   ledModuleId: z.string().nullable().optional(),
@@ -120,6 +122,13 @@ export function filterCompatibleOptions(
 
 function fitsBed(w: number, h: number, bedW: number, bedL: number): boolean {
   return (w <= bedW && h <= bedL) || (h <= bedW && w <= bedL);
+}
+
+const SCREW_NOTICE = 'Screw fit, retention and placement are unchecked.';
+
+function screwSummary(screws: ScrewSpec = { mode: 'unspecified' }): string {
+  const choice = formatScrews(screws);
+  return `${screws.mode === 'specified' ? `Requested screws: ${choice}` : choice}. ${SCREW_NOTICE}`;
 }
 
 export function validateManufacturability(catalog: KbCatalogData, input: DfmCheckInput): DfmReport {
@@ -397,7 +406,7 @@ export function validateManufacturability(catalog: KbCatalogData, input: DfmChec
         actualValue: `${width}×${height} mm`,
         limitValue: `${fiber.bedWidthMm}×${fiber.bedLengthMm} mm`,
         placeholderSpec: fiber.placeholderSpec,
-        suggestedFix: 'Split oversized fascia panels into modular bolted seams.',
+        suggestedFix: 'Split oversized fascia panels into modular sections.',
       });
     }
     if (material?.id === 'aluminum-sheet' && input.thicknessMm > fiber.maxAluminumThicknessMm) {
@@ -609,7 +618,7 @@ export function validateManufacturability(catalog: KbCatalogData, input: DfmChec
         actualValue: `${width}×${height}×${depth} mm`,
         limitValue: `${paint.boothWidthMm}×${paint.boothHeightMm}×${paint.boothDepthMm} mm`,
         placeholderSpec: paint.placeholderSpec,
-        suggestedFix: 'Split assembly into paintable sub-sections before final site bolting.',
+        suggestedFix: 'Split assembly into paintable sub-sections before final site assembly.',
       });
     }
     if (
@@ -681,6 +690,20 @@ export function validateManufacturability(catalog: KbCatalogData, input: DfmChec
     }
   }
 
+  if (input.screws?.mode === 'specified') {
+    violations.push({
+      severity: 'warning',
+      code: 'SCREW_REVIEW_REQUIRED',
+      process: 'general_fab',
+      title: 'Screw specification requires shop review',
+      message: SCREW_NOTICE,
+      actualValue: formatScrews(input.screws),
+      limitValue: 'No fastening rules applied',
+      placeholderSpec: false,
+      suggestedFix: 'Have the shop review the requested screws against the actual assembly.',
+    });
+  }
+
   const hasError = violations.some((v) => v.severity === 'error');
   const hasWarning = violations.some((v) => v.severity === 'warning');
   const status: DfmReport['status'] = hasError
@@ -691,7 +714,7 @@ export function validateManufacturability(catalog: KbCatalogData, input: DfmChec
 
   const summaryParts = [
     `${width}×${height}×${depth} mm (${input.environment})`,
-    material ? `${input.thicknessMm} mm ${material.name}` : input.materialId,
+    `${input.thicknessMm} mm ${material?.name ?? input.materialId}`,
     finish ? finish.name : input.finishId,
     led
       ? `${led.kelvin}K ${led.ipRating} LED`
@@ -699,6 +722,7 @@ export function validateManufacturability(catalog: KbCatalogData, input: DfmChec
         ? `Unknown LED module: ${input.ledModuleId}`
         : 'Non-illuminated',
     `Processes: ${input.processIds.join(', ')}`,
+    screwSummary(input.screws),
   ];
 
   return {
@@ -718,6 +742,7 @@ export interface PromptCompilationContext {
   environment: 'indoor' | 'outdoor';
   dimensionsMm: { width: number; height: number; depth: number };
   thicknessMm: number;
+  screws?: ScrewSpec;
   brandColorsHex?: string[];
   brandNotes?: string;
   calibrationSummary?: string;
@@ -759,14 +784,16 @@ export function compileDeterministicGroundedPrompt(ctx: PromptCompilationContext
     parts.push(`Estimated site reference (not a survey): ${ctx.calibrationSummary}.`);
   }
   if (ctx.dfmSummary) {
-    parts.push(`Shop-floor constraints: ${ctx.dfmSummary}.`);
+    parts.push(`Shop-floor constraints: ${ctx.dfmSummary}`);
   }
+  const screws = screwSummary(ctx.screws);
+  if (!ctx.dfmSummary?.includes(screws)) parts.push(screws);
   parts.push(
     'Photorealistic architectural photography, physically accurate material reflections, sharp typography, no floating or impossible geometry.',
   );
 
   const negativeConstraints =
-    'Avoid cartoon renders, distorted brand text, impossible paper-thin metal bends, visible LED hotspot dots, melting acrylic edges, or watermark overlays.';
+    'Do not infer fasteners or mounting locations. Avoid cartoon renders, distorted brand text, impossible paper-thin metal bends, visible LED hotspot dots, melting acrylic edges, or watermark overlays.';
 
   return {
     compiledPrompt: parts.join(' '),

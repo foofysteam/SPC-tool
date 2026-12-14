@@ -72,10 +72,10 @@ function SessionMaterialsPanel({
   return (
     <div className="cad-editor-panel">
       <form className="cad-panel-card" noValidate onSubmit={(event) => void submit(event)}>
-        <h3>Material &amp; finish</h3>
+        <h3>Visual finish</h3>
         <p className="cad-panel-muted">
-          Applies the CAD finish profile. This does not change stock thickness or specify a
-          fabrication material.
+          Changes appearance in the preview and renders. Set physical stock and thickness in Stock
+          &amp; screws.
         </p>
         {!canWrite && <p>Read-only access. You can inspect the selected finish.</p>}
         {!part && <p>Select a part in the model or the parts and faces panel.</p>}
@@ -167,7 +167,7 @@ function SessionMaterialsPanel({
               )}
             </fieldset>
             <section className="cad-panel-pending" aria-labelledby={`${id}-pending`}>
-              <h4 id={`${id}-pending`}>Pending material</h4>
+              <h4 id={`${id}-pending`}>Pending finish</h4>
               {profile ? (
                 <>
                   <p className="cad-panel-swatch-line">

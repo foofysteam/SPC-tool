@@ -13,6 +13,7 @@ import {
 } from '@spc/shared';
 import { MaterialsPanel } from '../components/studio/MaterialsPanel';
 import { OpsPanel } from '../components/studio/OpsPanel';
+import { PartSpecEditor, PartsSummary } from '../components/studio/PartSpecs';
 import { RenderQueuePanel } from '../components/studio/RenderQueuePanel';
 import { SheetExporterPanel } from '../components/studio/SheetExporterPanel';
 import { StudioFilePicker } from '../components/StudioFilePicker';
@@ -35,7 +36,7 @@ const CAMERAS: [CameraPreset, string][] = [
 
 type Load<T> = { value?: T; loading: boolean; issue?: string };
 const LOADING = { loading: true };
-type EditorTab = 'edit' | 'materials';
+type EditorTab = 'edit' | 'specs' | 'materials';
 
 function message(error: unknown, fallback: string) {
   if (error instanceof ApiRequestError) {
@@ -84,6 +85,8 @@ export function CadStudio({
   const [intakeCompletions, setIntakeCompletions] = useState(0);
   const focusedCompletion = useRef(0);
   const [editor, setEditor] = useState<EditorTab>('edit');
+  const [draftPart, setDraftPart] = useState<string>();
+  const [savedPart, setSavedPart] = useState<{ revision: string; id: string }>();
   const [attempt, setAttempt] = useState(0);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
   const active =
@@ -142,6 +145,7 @@ export function CadStudio({
   }, [authed, canWrite, catalogAttempt]);
 
   function reload() {
+    setDraftPart(undefined);
     setFailure(undefined);
     setStale(false);
     setSessions(LOADING);
@@ -155,6 +159,10 @@ export function CadStudio({
     try {
       const { session } = await action();
       if (!alive.current) return false;
+      setDraftPart(undefined);
+      const last = session.ops.at(-1);
+      if (last?.type === 'part_spec')
+        setSavedPart({ revision: session.revisionId, id: last.partId });
       setSessions((prev) => ({
         loading: false,
         value: [session, ...(prev.value ?? []).filter(({ id }) => id !== session.id)],
@@ -227,7 +235,7 @@ export function CadStudio({
               hint="STEP or STP · up to 50 MB"
               kind="step"
               accept=".step,.stp"
-              disabled={!!mutation}
+              disabled={!!mutation || !!draftPart}
               onFile={upload}
             />
           </section>
@@ -271,7 +279,7 @@ export function CadStudio({
                 <button
                   type="button"
                   className="btn ghost"
-                  disabled={!!mutation || !sampleId}
+                  disabled={!!mutation || !!draftPart || !sampleId}
                   onClick={() =>
                     void revise('Building sample STEP…', () =>
                       authed((token) =>
@@ -323,7 +331,7 @@ export function CadStudio({
             Saved model
             <select
               value={active.id}
-              disabled={!!mutation}
+              disabled={!!mutation || !!draftPart}
               onChange={(e) => {
                 setFailure(undefined);
                 setSelectedId(e.target.value);
@@ -352,18 +360,28 @@ export function CadStudio({
                 type="button"
                 ref={addModelButton}
                 className="btn ghost"
-                disabled={!!mutation}
+                disabled={!!mutation || !!draftPart}
                 aria-expanded={addingModel}
                 onClick={() => setAddingModel((open) => !open)}
               >
                 {addingModel ? 'Hide model intake' : 'Add model'}
               </button>
             )}
-            <button type="button" className="btn ghost" disabled={!!mutation} onClick={reload}>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={!!mutation || !!draftPart}
+              onClick={reload}
+            >
               Reload models
             </button>
             {view === 'cad' && (
-              <button type="button" className="btn" disabled={!!mutation} onClick={onOpenOutputs}>
+              <button
+                type="button"
+                className="btn"
+                disabled={!!mutation || !!draftPart}
+                onClick={onOpenOutputs}
+              >
                 Open outputs <span aria-hidden="true">→</span>
               </button>
             )}
@@ -374,16 +392,24 @@ export function CadStudio({
         <RevisionWorkspace
           key={`${active.id}:${active.revisionId}`}
           session={active}
+          initialPart={savedPart?.revision === active.revisionId ? savedPart.id : undefined}
+          draftPart={draftPart}
+          onDraftPart={setDraftPart}
+          onOpenCad={onOpenCad}
           canWrite={canWrite}
           view={view}
           editor={editor}
           onEditorChange={setEditor}
           busy={!!mutation}
           onApply={(ops) =>
-            revise('Rebuilding and saving model…', () =>
-              authed((token) =>
-                cadApi.applyOps(token, project.id, active.id, ops, active.revisionId),
-              ),
+            revise(
+              ops.at(-1)?.type === 'part_spec'
+                ? 'Saving part specifications…'
+                : 'Rebuilding and saving model…',
+              () =>
+                authed((token) =>
+                  cadApi.applyOps(token, project.id, active.id, ops, active.revisionId),
+                ),
             )
           }
         />
@@ -394,6 +420,10 @@ export function CadStudio({
 
 function RevisionWorkspace({
   session,
+  initialPart,
+  draftPart,
+  onDraftPart,
+  onOpenCad,
   view,
   canWrite,
   editor,
@@ -402,6 +432,10 @@ function RevisionWorkspace({
   onApply,
 }: {
   session: CadSessionDto;
+  initialPart?: string;
+  draftPart?: string;
+  onDraftPart: (id?: string) => void;
+  onOpenCad: () => void;
   view: 'cad' | 'outputs';
   canWrite: boolean;
   editor: EditorTab;
@@ -410,7 +444,11 @@ function RevisionWorkspace({
   onApply: (ops: CadOp[]) => Promise<boolean>;
 }) {
   const authed = useAuth((s) => s.authed);
-  const [part, setPart] = useState<string | null>(session.metadata.parts[0]?.partId ?? null);
+  const [part, setPart] = useState<string | null>(
+    initialPart ?? session.metadata.parts[0]?.partId ?? null,
+  );
+  const selectedPart =
+    session.metadata.parts.find((p) => p.partId === part) ?? session.metadata.parts[0];
   const [face, setFace] = useState<string | null>(null);
   const [camera, setCamera] = useStudioPreference('cameraPreset', 'three_quarter');
   const [cameraTick, setCameraTick] = useState(0);
@@ -438,6 +476,7 @@ function RevisionWorkspace({
     }
   }
   function selectFace(partId: string | null, faceId: string | null) {
+    if (draftPart || busy) return;
     setPart(partId);
     setFace(faceId);
   }
@@ -473,8 +512,8 @@ function RevisionWorkspace({
           </button>
         </div>
       )}
-      {view === 'cad' ? (
-        <div className="sc-cad-grid">
+      <div hidden={view !== 'cad'}>
+        <div className={`sc-cad-grid ${editor === 'specs' ? 'spec-layout' : ''}`}>
           <section className="sc-preview-desk" aria-label="STEP model preview">
             <header className="sc-preview-head">
               <h3>Model preview</h3>
@@ -495,76 +534,131 @@ function RevisionWorkspace({
                 </button>
               ))}
             </nav>
-            <ModelPreview
-              session={session}
-              camera={camera}
-              cameraTick={cameraTick}
-              part={part}
-              face={face}
-              onSelect={selectFace}
-            />
+            {view === 'cad' && (
+              <ModelPreview
+                session={session}
+                camera={camera}
+                cameraTick={cameraTick}
+                part={part}
+                face={face}
+                onSelect={selectFace}
+              />
+            )}
+            {editor === 'specs' && (
+              <PartsSummary
+                session={session}
+                selected={selectedPart?.partId}
+                disabled={!!draftPart || busy}
+                onChoose={(id) => selectFace(id, null)}
+              />
+            )}
           </section>
           <aside className="sc-cad-inspector" aria-label="CAD inspector">
             <nav className="sc-subnav" aria-label="CAD tools">
               <button
                 type="button"
                 aria-current={editor === 'edit' ? 'page' : undefined}
+                disabled={!!draftPart || busy}
                 onClick={() => onEditorChange('edit')}
               >
                 Edit revision
               </button>
               <button
                 type="button"
+                aria-current={editor === 'specs' ? 'page' : undefined}
+                disabled={busy}
+                onClick={() => onEditorChange('specs')}
+              >
+                Stock &amp; screws
+              </button>
+              <button
+                type="button"
                 aria-current={editor === 'materials' ? 'page' : undefined}
+                disabled={!!draftPart || busy}
                 onClick={() => onEditorChange('materials')}
               >
-                Materials
+                Finish
               </button>
             </nav>
-            <MaterialInventory>
-              {(materials) =>
-                editor === 'edit' ? (
-                  <OpsPanel
-                    {...tools}
-                    materials={materials}
-                    verifiedGeometryEdits={session.metadata.contractVersion === 1}
-                    onSelectPartFace={selectFace}
-                    onDownloadBinary={async (path, filename) => {
-                      await download(path, filename).catch((e: Error) => setBinaryIssue(e.message));
-                    }}
-                  />
-                ) : (
-                  <MaterialsPanel {...tools} materials={materials} />
-                )
-              }
-            </MaterialInventory>
+            {editor === 'specs' ? (
+              selectedPart ? (
+                <PartSpecEditor
+                  key={selectedPart.partId}
+                  session={session}
+                  part={selectedPart}
+                  onChoose={(id) => selectFace(id, null)}
+                  canWrite={canWrite}
+                  busy={busy}
+                  onApplyOps={onApply}
+                  onDirty={(dirty) => onDraftPart(dirty ? selectedPart.partId : undefined)}
+                />
+              ) : (
+                <p role="status">No editable parts found in this model.</p>
+              )
+            ) : (
+              view === 'cad' && (
+                <MaterialInventory>
+                  {(materials) =>
+                    editor === 'edit' ? (
+                      <OpsPanel
+                        {...tools}
+                        materials={materials}
+                        verifiedGeometryEdits={session.metadata.contractVersion === 1}
+                        onSelectPartFace={selectFace}
+                        onDownloadBinary={async (path, filename) => {
+                          await download(path, filename).catch((e: Error) =>
+                            setBinaryIssue(e.message),
+                          );
+                        }}
+                      />
+                    ) : (
+                      <MaterialsPanel {...tools} materials={materials} />
+                    )
+                  }
+                </MaterialInventory>
+              )
+            )}
           </aside>
         </div>
-      ) : (
-        <>
-          <nav className="sc-subnav" aria-label="Output type">
-            <button
-              type="button"
-              aria-current={output === 'drawings' ? 'page' : undefined}
-              onClick={() => setOutput('drawings')}
-            >
-              Drawings
+      </div>
+      {view === 'outputs' &&
+        (draftPart || busy ? (
+          <div className="sc-state" role="status">
+            <p>
+              {busy
+                ? 'Saving the model. Outputs will open when the revision is ready.'
+                : 'Part specs are unsaved. Save or discard them in CAD before opening outputs.'}
+            </p>
+            <button className="btn" type="button" onClick={onOpenCad}>
+              Return to CAD
             </button>
-            <button
-              type="button"
-              aria-current={output === 'renders' ? 'page' : undefined}
-              onClick={() => setOutput('renders')}
-            >
-              Renders
-            </button>
-          </nav>
-          {output === 'drawings' ? (
-            <Drawings session={session} canWrite={canWrite} download={download} />
-          ) : (
-            <Renders session={session} canWrite={canWrite} download={download} />
-          )}
-        </>
-      )}
+          </div>
+        ) : (
+          <>
+            <nav className="sc-subnav" aria-label="Output type">
+              <button
+                type="button"
+                aria-current={output === 'drawings' ? 'page' : undefined}
+                onClick={() => setOutput('drawings')}
+              >
+                Drawings
+              </button>
+              <button
+                type="button"
+                aria-current={output === 'renders' ? 'page' : undefined}
+                onClick={() => setOutput('renders')}
+              >
+                Renders
+              </button>
+            </nav>
+            <PartsSummary session={session} />
+            {output === 'drawings' ? (
+              <Drawings session={session} canWrite={canWrite} download={download} />
+            ) : (
+              <Renders session={session} canWrite={canWrite} download={download} />
+            )}
+          </>
+        ))}
     </>
   );
 }

@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { partSpecsFor } from '@spc/shared';
 import type {
   CadMetadata,
   CadOp,
@@ -50,10 +51,22 @@ function makeFakeCompute(): {
           },
         ],
       },
+      {
+        partId: 'part_1',
+        name: 'Panel',
+        materialId: 'opal_acrylic',
+        volumeMm3: 1000,
+        surfaceAreaMm2: 500,
+        bbox: { min: [0, 0, 0], max: [10, 10, 10], size: [10, 10, 10] },
+        planarFaces: [],
+      },
     ],
     faceMaterialOverrides: {},
     uvDecals: [],
-    dfmIssues: [],
+    dfmIssues: [
+      { code: 'tig_weld_min_thickness', severity: 'warning', message: 'Finish-derived gauge' },
+      { code: 'cnc_bed_envelope', severity: 'warning', message: 'Check bed size' },
+    ],
     appliedOpsCount: ops.length,
     warnings: [],
   });
@@ -100,7 +113,7 @@ function makeFakeCompute(): {
         filename: `${sampleId}.step`,
         step,
         glb: Buffer.from('glTF-SAMPLE'),
-        sourceSha256: 'abc123sha',
+        sourceSha256: `sha:${step.toString('utf8').slice(0, 12)}`,
         metadata: baseMeta(),
       };
     },
@@ -140,6 +153,8 @@ function makeFakeCompute(): {
           projection: options.projection,
           title: options.title ?? 'Test sheet',
           revision: options.revision,
+          modelRevision: options.modelRevision,
+          partSchedule: structuredClone(options.partSchedule),
           artifactKind: format === 'dxf' ? 'model_space_projection' : 'scaled_drawing',
           bboxMm: [500, 60, 240],
           views: {},
@@ -241,6 +256,188 @@ async function createSample(): Promise<{ base: string; session: CadSessionDto }>
 function artifact(url: string) {
   return env.app.inject({ url, headers: { authorization: `Bearer ${env.adminToken}` } });
 }
+
+describe('Revisioned part specifications', () => {
+  const spec = {
+    stock: 'Aluminum 5052',
+    thicknessMm: 3,
+    screws: { mode: 'specified', size: 'M4', lengthMm: 3, count: 8 },
+  } as const;
+  const op = { type: 'part_spec', partId: 'part_0', spec } as const;
+
+  it('replays only worker ops with original IDs, replaces specs, and restores them on undo', async () => {
+    const { base, session } = await createSample();
+    const save = async (from: CadSessionDto, ops: CadOp[]) => {
+      const res = await env.api(env.adminToken, 'POST', `${base}/ops`, {
+        expectedRevision: from.revisionId,
+        ops,
+      });
+      expect(res.status, JSON.stringify(res.json.error)).toBe(200);
+      return res.json.session as CadSessionDto;
+    };
+    const replay = vi.spyOn(fake.client, 'rebuildCad');
+    try {
+      const first = await save(session, [op]);
+      expect(first.revisionId).not.toBe(session.revisionId);
+      expect(first.metadata.parts).toEqual(session.metadata.parts);
+      expect(first.metadata.appliedOpsCount).toBe(1);
+      expect(replay).toHaveBeenLastCalledWith(expect.any(Buffer), []);
+      expect(first.metadata.dfmIssues).toContainEqual(
+        expect.objectContaining({
+          code: 'screw_length_vs_stock',
+          partId: 'part_0',
+          severity: 'warning',
+        }),
+      );
+      expect(first.metadata.dfmCoverage?.notChecked).toContain(
+        'screw_fit_clearance_and_thread_engagement',
+      );
+      const codes = first.metadata.dfmIssues.map((issue) => issue.code);
+      expect(codes).not.toContain('tig_weld_min_thickness');
+      expect(codes).toContain('cnc_bed_envelope');
+      const finish = {
+        type: 'material_swap',
+        id: 'appearance',
+        partId: 'part_0',
+        materialId: 'satin_brass',
+      } as const;
+      const second = await save(first, [...first.ops, finish]);
+      expect(replay).toHaveBeenLastCalledWith(expect.any(Buffer), [finish]);
+      const replacement = { stock: null, thicknessMm: null, screws: { mode: 'none' } } as const;
+      const third = await save(second, [...second.ops, { ...op, spec: replacement }]);
+      expect(partSpecsFor(third.ops).get(op.partId)).toEqual(replacement);
+      expect(third.metadata.dfmIssues.map((issue) => issue.code)).not.toContain(
+        'screw_length_vs_stock',
+      );
+      const restored = await save(third, third.ops.slice(0, -1));
+      expect(partSpecsFor(restored.ops).get(op.partId)).toEqual(spec);
+      expect(restored.metadata).toEqual(second.metadata);
+      expect((await env.api(env.adminToken, 'GET', base)).json.session).toEqual(restored);
+      expect(
+        (
+          await env.api(env.adminToken, 'POST', `${base}/ops`, {
+            expectedRevision: third.revisionId,
+            ops: [],
+          })
+        ).status,
+      ).toBe(409);
+      expect(replay).toHaveBeenCalledTimes(4);
+    } finally {
+      replay.mockRestore();
+    }
+  });
+
+  it('rejects invalid input and unknown or reassigned part targets without publication', async () => {
+    const { base, session } = await createSample();
+    const save = (edit: unknown) =>
+      env.api(env.adminToken, 'POST', `${base}/ops`, {
+        expectedRevision: session.revisionId,
+        ops: [edit],
+      });
+    const original = fake.client.rebuildCad.bind(fake.client);
+    const replay = vi.spyOn(fake.client, 'rebuildCad');
+    try {
+      for (const edit of [
+        { ...op, partId: 'part_99' },
+        { ...op, faceId: 'part_0_face_0' },
+        { ...op, spec: { ...spec, thicknessMm: -1 } },
+        { ...op, spec: { ...spec, screws: { ...spec.screws, count: 1.5 } } },
+      ])
+        expect((await save(edit)).status).toBe(400);
+      expect(replay).not.toHaveBeenCalled();
+      replay.mockImplementationOnce(async (...args) => {
+        const result = await original(...args);
+        result.metadata.parts[0]!.name = 'Other component';
+        return result;
+      });
+      expect((await save(op)).status).toBe(400);
+      replay.mockImplementationOnce(async (...args) => ({
+        ...(await original(...args)),
+        sourceSha256: 'stale',
+      }));
+      expect((await save(op)).status).toBe(502);
+      expect((await env.api(env.adminToken, 'GET', base)).json.session).toEqual(session);
+    } finally {
+      replay.mockRestore();
+    }
+  });
+
+  it('pins all parts, rejects ignored or altered snapshot fields and isolates obsolete drawings', async () => {
+    const { base, session } = await createSample();
+    const save = await env.api(env.adminToken, 'POST', `${base}/ops`, {
+      expectedRevision: session.revisionId,
+      ops: [op],
+    });
+    expect(save.status).toBe(200);
+    const revision = save.json.session.revisionId as string;
+    const path = `${base}/sheets`;
+    const exportSheet = () =>
+      env.api(env.adminToken, 'POST', path, {
+        expectedRevision: revision,
+        modelRevision: 'spoofed',
+        partSchedule: [],
+        revision: 'B',
+      });
+    const original = fake.client.exportSheet.bind(fake.client);
+    const worker = vi.spyOn(fake.client, 'exportSheet');
+    try {
+      for (const mismatch of [
+        { modelRevision: session.revisionId },
+        { partSchedule: undefined },
+        { partSchedule: [] },
+      ]) {
+        worker.mockImplementationOnce(async (...args) => {
+          const result = await original(...args);
+          Object.assign(result.meta, mismatch);
+          return result;
+        });
+        expect((await exportSheet()).status).toBe(502);
+      }
+      expect((await env.api(env.adminToken, 'GET', path)).json.exports).toEqual([]);
+      const response = await exportSheet();
+      expect(response.status).toBe(201);
+      const sheet = response.json.export;
+      expect(sheet.filename).toContain(revision.slice(0, 12));
+      expect(sheet.drawing).toMatchObject({ revision: 'B', modelRevision: revision });
+      expect(sheet.drawing.partSchedule).toEqual([
+        { partId: 'part_0', name: 'Cabinet', finish: 'powder coat black', ...spec },
+        {
+          partId: 'part_1',
+          name: 'Panel',
+          finish: 'opal acrylic',
+          stock: null,
+          thicknessMm: null,
+          screws: { mode: 'unspecified' },
+        },
+      ]);
+      expect((await artifact(sheet.downloadUrl)).statusCode).toBe(200);
+      const scoped = `${path}?revision=${revision}`;
+      expect((await env.api(env.adminToken, 'GET', scoped)).json.exports).toEqual([sheet]);
+      const undo = await env.api(env.adminToken, 'POST', `${base}/ops`, {
+        expectedRevision: revision,
+        ops: [],
+      });
+      expect(undo.status).toBe(200);
+      expect((await exportSheet()).status).toBe(409);
+      expect((await artifact(sheet.downloadUrl)).statusCode).toBe(409);
+      const latest = `${path}?revision=${undo.json.session.revisionId}`;
+      expect((await env.api(env.adminToken, 'GET', latest)).json.exports).toEqual([]);
+      const history = await env.api(env.adminToken, 'GET', path);
+      expect(history.json.exports[0].drawing).toEqual(sheet.drawing);
+      // A pre-schedule or mismatched row cannot be offered as a verified current drawing.
+      await env.handle.db
+        .update(cadExports)
+        .set({ revisionId: undo.json.session.revisionId })
+        .where(eq(cadExports.id, sheet.id));
+      expect((await env.api(env.adminToken, 'GET', latest)).json.exports).toEqual([]);
+      expect(
+        (await artifact(`${path}/${sheet.id}?revision=${undo.json.session.revisionId}`)).statusCode,
+      ).toBe(409);
+    } finally {
+      worker.mockRestore();
+    }
+  });
+});
 
 describe('CAD revision isolation', () => {
   const scale: CadOp = { type: 'scale', mode: 'uniform', factor: 2 };
@@ -348,7 +545,7 @@ describe('CAD revision isolation', () => {
     }
   });
 
-  it('pins sheet STEP, render GLB, materials, and output IDs across an intervening rebuild', async () => {
+  it('pins worker inputs but rejects publishing an outdated drawing after an intervening rebuild', async () => {
     const { base, session } = await createSample();
     for (const kind of ['ops', 'sheets', 'renders']) {
       expect(await env.api(env.adminToken, 'POST', `${base}/${kind}`, { ops: [] })).toMatchObject({
@@ -400,23 +597,27 @@ describe('CAD revision isolation', () => {
 
       const [sheetResponse, renderResponse] = await Promise.all([sheet, render]);
       expect(sheetResponse).toMatchObject({
-        status: 201,
-        json: { export: { revisionId: pinned.revisionId } },
+        status: 409,
+        json: { error: { code: 'stale_cad_revision' } },
       });
       expect(renderResponse).toMatchObject({
         status: 201,
         json: { render: { revisionId: pinned.revisionId } },
       });
+      const materials = {
+        'part:part_0': { materialId: 'satin_brass' },
+        'part:part_1': { materialId: 'opal_acrylic' },
+      };
       expect(exportSheet).toHaveBeenCalledWith(
         expect.any(Buffer),
-        { 'part:part_0': { materialId: 'satin_brass' } },
-        expect.objectContaining({ revision: 'B' }),
+        materials,
+        expect.objectContaining({ revision: 'B', modelRevision: pinned.revisionId }),
       );
       expect(exportSheet.mock.calls[0]![0].toString()).toContain('|OPS:1');
       expect(submitRender).toHaveBeenCalledWith(
         expect.objectContaining({
           glb: Buffer.from('glTF-REBUILT-1'),
-          appliedMaterials: { 'part:part_0': { materialId: 'satin_brass' } },
+          appliedMaterials: materials,
         }),
       );
       for (const path of Object.values(paths)) {
@@ -428,11 +629,10 @@ describe('CAD revision isolation', () => {
       expect(submitRender).toHaveBeenCalledTimes(1);
       const listedSheets = await env.api(env.adminToken, 'GET', paths.sheets);
       const listedRenders = await env.api(env.adminToken, 'GET', paths.renders);
-      expect(listedSheets.json.exports).toMatchObject([{ revisionId: pinned.revisionId }]);
+      expect(listedSheets.json.exports).toEqual([]);
       expect(listedRenders.json.renders).toMatchObject([
         { revisionId: pinned.revisionId, status: 'completed' },
       ]);
-      expect((await artifact(sheetResponse.json.export.downloadUrl)).statusCode).toBe(200);
       expect((await artifact(listedRenders.json.renders[0].imageUrl)).statusCode).toBe(200);
     } finally {
       resumeReads.release();

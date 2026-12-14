@@ -55,6 +55,11 @@ describe('Concept Generation & Grounded Model Routing', () => {
     );
     expect(res.json.concept.status).toBe('failed');
     expect(res.json.concept.compiledPrompt).toContain('1500×420×50 mm');
+    expect(res.json.concept.compiledPrompt).toContain('Screws not specified');
+    expect(res.json.concept.referenceSummary.shopSpec.screws).toEqual({ mode: 'unspecified' });
+    expect(res.json.concept.referenceSummary.shopSpec.processIds).toEqual(
+      res.json.concept.referenceSummary.processIds,
+    );
     expect(res.json.concept.dfmReport.status).toBe('pass');
   });
 
@@ -103,6 +108,8 @@ describe('Concept Generation & Grounded Model Routing', () => {
       new OpenAiProvider(undefined),
     ]);
 
+    const compiler = vi.spyOn(mockedRouter, 'generate');
+    const image = vi.spyOn(mockedRouter, 'generateImage');
     env = await createTestEnv({}, { modelRouter: mockedRouter });
     const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
       name: 'Studio Org',
@@ -174,19 +181,25 @@ describe('Concept Generation & Grounded Model Routing', () => {
     expect(crossRef.status).toBe(400);
 
     // Valid generation succeeds and saves signed private image asset
+    const shopSpec = {
+      archetypeId: 'halo_channel_letter',
+      environment: 'outdoor',
+      dimensionsMm: { width: 1800, height: 450, depth: 50 },
+      materialId: 'ss-304',
+      thicknessMm: 1.75,
+      screws: { mode: 'specified', size: 'M4', lengthMm: 16, count: 6 },
+      finishId: 'brushed-metal',
+      ledModuleId: 'led-3000k-ip65',
+      processIds: ['laser_fiber', 'general_fab'],
+      allowSeamSplit: true,
+    };
     const gen = await env.api(
       designer.tokens.accessToken,
       'POST',
       `/v1/projects/${projA.json.project.id}/concepts/generate`,
       {
         prompt: 'SpaceCrafter flagship fascia halo sign',
-        archetypeId: 'halo_channel_letter',
-        environment: 'outdoor',
-        dimensionsMm: { width: 1800, height: 450, depth: 50 },
-        materialId: 'ss-304',
-        thicknessMm: 1.5,
-        finishId: 'brushed-metal',
-        ledModuleId: 'led-4000k',
+        ...shopSpec,
         sitePhotoAssetId: sitePhoto.json.asset.id,
         brandLogoAssetIds: [logo.json.asset.id],
       },
@@ -197,6 +210,31 @@ describe('Concept Generation & Grounded Model Routing', () => {
     expect(gen.json.concept.provider).toBe('gemini');
     expect(gen.json.concept.promptCompiler).toBe('anthropic:claude-opus-5.5');
     expect(gen.json.concept.imageUrl).toContain('/v1/assets/signed/');
+    expect(compiler.mock.calls[0]?.[0].system).toContain('Do not infer fasteners');
+    // The mock compiler omits the gauge and screws. The image request must retain both.
+    for (const prompt of [compiler.mock.calls[0]?.[0].prompt, image.mock.calls[0]?.[0].prompt]) {
+      expect(prompt).toContain('1.75 mm Stainless Steel 304');
+      expect(prompt).toContain('6 × M4 · 16 mm long');
+      expect(prompt).toContain('Screw fit, retention and placement are unchecked');
+    }
+    expect(image.mock.calls[0]?.[0].negativePrompt).toContain('Do not infer fasteners');
+    expect(gen.json.concept.dfmReport).toMatchObject({
+      status: 'pass_with_warnings',
+      violations: expect.arrayContaining([
+        expect.objectContaining({ code: 'NON_STANDARD_THICKNESS' }),
+        expect.objectContaining({ code: 'SCREW_REVIEW_REQUIRED', severity: 'warning' }),
+      ]),
+      provenance: {
+        notChecked: expect.arrayContaining(['screw_fit', 'screw_retention', 'screw_placement']),
+      },
+    });
+    const history = await env.api(
+      designer.tokens.accessToken,
+      'GET',
+      `/v1/projects/${projA.json.project.id}/concepts`,
+    );
+    expect(history.json.concepts[0].referenceSummary.shopSpec).toEqual(shopSpec);
+    expect(history.json.concepts[0].compiledPrompt).toBe(image.mock.calls[0]?.[0].prompt);
 
     const imgResp = await env.app.inject({
       method: 'GET',
@@ -282,6 +320,19 @@ describe('Concept Generation & Grounded Model Routing', () => {
     });
     expect(manual.json.concept.compiledPrompt).not.toContain('True-scale');
     expect(manual.json.concept.dfmReport.provenance.usesPlaceholderSpecs).toBe(true);
+
+    const noScrews = await compile({ ...input, screws: { mode: 'none' } });
+    expect(noScrews.json.concept.referenceSummary.shopSpec.screws).toEqual({ mode: 'none' });
+    expect(noScrews.json.concept.compiledPrompt).toContain('No screws');
+    expect(noScrews.json.concept.compiledPrompt).not.toContain('Screws not specified');
+    for (const invalid of [
+      { materialId: 'custom-material' },
+      { thicknessMm: 1001 },
+      { screws: { mode: 'specified', size: 'M4', lengthMm: 10, count: 0 } },
+      { screws: { mode: 'none', count: 2 } },
+    ]) {
+      expect((await compile({ ...input, ...invalid })).status).toBe(400);
+    }
 
     const dimensionSource = {
       kind: 'photo_calibration',

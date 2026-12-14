@@ -4,6 +4,7 @@ import { and, desc, eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import {
   cadRevisionPreconditionSchema,
+  partSpecsFor,
   persistedDrawingSchema,
   createSampleSessionSchema,
   renderJobRequestSchema,
@@ -12,14 +13,17 @@ import {
   uploadStepSessionSchema,
   type CadExportDto,
   type CadMetadata,
+  type CadOp,
   type CadSessionDto,
   type RenderJobDto,
   type RenderPreset,
   type SheetExportRequest,
+  type SheetSnapshot,
 } from '@spc/shared';
 import { canAccessProject } from '../access';
 import type { AppContext } from '../app';
 import { audit } from '../audit';
+import { matchesSheetSnapshot } from '../compute-client';
 import { cadExports, cadSessions, projects, renderJobs } from '../db/schema';
 import { AppError, badRequest, notFound } from '../errors';
 
@@ -59,6 +63,104 @@ function requireRevision(row: CadSessionRow, expectedRevision: string): string {
   return id;
 }
 
+function partsById(metadata: CadMetadata) {
+  const parts = new Map(metadata.parts.map((part) => [part.partId, part]));
+  if (!parts.size || parts.size !== metadata.parts.length || parts.size !== metadata.solidCount) {
+    throw new AppError(502, 'compute_invalid_response', 'CAD part identities are ambiguous.');
+  }
+  return parts;
+}
+
+function scheduleFor(session: CadSessionRow): SheetSnapshot['partSchedule'] {
+  const specs = partSpecsFor(session.ops);
+  const parts = partsById(session.metadata);
+  for (const id of specs.keys()) {
+    if (!parts.has(id)) throw badRequest('A fabrication spec no longer matches a CAD part.');
+  }
+  const overrides = session.metadata.faceMaterialOverrides ?? {};
+  return session.metadata.parts.map((part) => {
+    const spec = specs.get(part.partId);
+    const faces = part.faceIds ?? part.planarFaces.map((face) => face.faceId);
+    const hasOverrides = faces.some((id) => Object.hasOwn(overrides, id));
+    const finish =
+      part.materialId.replaceAll('_', ' ') + (part.customHex ? ` ${part.customHex}` : '');
+    return {
+      partId: part.partId,
+      name: part.name || part.partId,
+      finish: hasOverrides ? `${finish} + face overrides` : finish,
+      stock: spec?.stock ?? null,
+      thicknessMm: spec?.thicknessMm ?? null,
+      screws: spec?.screws ?? { mode: 'unspecified' },
+    };
+  });
+}
+
+// Worker rules see appearance tags, not stock, and cannot infer a sheet gauge
+// from the bounding box. Never present those guesses as manufacturing checks.
+const finishBasedRules = new Set([
+  'tig_weld_min_thickness',
+  'paint_before_acrylic_order',
+  'led_cavity_depth',
+]);
+
+function fabricationReview(metadata: CadMetadata, ops: CadOp[]): CadMetadata {
+  const specs = partSpecsFor(ops);
+  const dfmIssues = metadata.dfmIssues.filter((issue) => !finishBasedRules.has(issue.code));
+  const unchecked = new Set(
+    metadata.dfmCoverage?.notChecked ?? [
+      'channel_bender_geometry',
+      'weld_clearance',
+      'paint_assembly_order',
+      'actual_led_cavity_depth',
+      'actual_cutout_edge_clearance',
+    ],
+  );
+  unchecked.add('stock_weldability');
+  unchecked.add('stock_thickness_vs_actual_geometry');
+  unchecked.add('screw_fit_clearance_and_thread_engagement');
+  unchecked.add('hardware_placement_and_load_capacity');
+  dfmIssues.push({
+    severity: 'info',
+    code: 'fabrication_not_checked',
+    message:
+      'Stock and screws are schedule notes only. Actual wall thickness, screw fit, hole placement, thread engagement and load capacity were not checked.',
+  });
+  for (const part of metadata.parts) {
+    const spec = specs.get(part.partId);
+    if (!spec) continue;
+    const { stock, thicknessMm, screws } = spec;
+    if (stock === null || screws.mode === 'unspecified') {
+      dfmIssues.push({
+        severity: 'info',
+        code: 'incomplete_part_spec',
+        partId: part.partId,
+        message: [
+          stock === null ? 'Stock and thickness not specified.' : '',
+          screws.mode === 'unspecified' ? 'Screws not specified.' : '',
+        ]
+          .join(' ')
+          .trim(),
+      });
+    }
+    if (screws.mode === 'specified' && thicknessMm !== null && screws.lengthMm <= thicknessMm) {
+      dfmIssues.push({
+        severity: 'warning',
+        code: 'screw_length_vs_stock',
+        partId: part.partId,
+        message: `Screw length (${screws.lengthMm} mm) does not exceed scheduled stock thickness (${thicknessMm} mm). If fastening through this stock, review the joint and required engagement.`,
+      });
+    }
+  }
+  return {
+    ...metadata,
+    dfmIssues,
+    dfmCoverage: {
+      rulesVersion: `${metadata.dfmCoverage?.rulesVersion ?? 'unknown'} + schedule-v1`,
+      notChecked: [...unchecked],
+    },
+  };
+}
+
 function buildAppliedMaterialsMap(metadata: CadMetadata): Record<string, Record<string, unknown>> {
   const existing = (
     metadata as unknown as { appliedMaterials?: Record<string, Record<string, unknown>> }
@@ -93,7 +195,7 @@ function toCadSessionDto(row: CadSessionRow): CadSessionDto {
     sourceFilename: row.sourceFilename,
     sourceSha256: row.sourceSha256,
     ops: row.ops,
-    metadata: row.metadata,
+    metadata: fabricationReview(row.metadata, row.ops),
     glbUrl: `${base}/glb?revision=${revisionId}`,
     stepUrl: `${base}/step?revision=${revisionId}`,
     sourceStepUrl: `${base}/source-step`,
@@ -103,7 +205,8 @@ function toCadSessionDto(row: CadSessionRow): CadSessionDto {
   };
 }
 
-function toCadExportDto(row: typeof cadExports.$inferSelect): CadExportDto {
+function toCadExportDto(row: typeof cadExports.$inferSelect, revision?: string): CadExportDto {
+  const query = revision ? `?revision=${revision}` : '';
   return {
     id: row.id,
     sessionId: row.sessionId,
@@ -115,7 +218,7 @@ function toCadExportDto(row: typeof cadExports.$inferSelect): CadExportDto {
     projection: row.projection,
     sheetSize: row.sheetSize,
     purpose: row.purpose,
-    downloadUrl: `/v1/projects/${row.projectId}/cad/sessions/${row.sessionId}/sheets/${row.id}`,
+    downloadUrl: `/v1/projects/${row.projectId}/cad/sessions/${row.sessionId}/sheets/${row.id}${query}`,
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -444,8 +547,34 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
         }
       }
 
+      const specs = partSpecsFor(opsWithIds);
+      const previous = partsById(session.metadata);
+      for (const id of specs.keys()) {
+        if (!previous.has(id)) {
+          throw badRequest('Select a part in the current CAD revision.', 'invalid_part_target');
+        }
+      }
+      // Allocate IDs in the authored history, not in the filtered worker stack.
+      const workerOps = opsWithIds.filter((op) => op.type !== 'part_spec');
       const sourceStep = await ctx.storage.get(session.sourceStepKey);
-      const rebuilt = await ctx.compute.rebuildCad(sourceStep, opsWithIds);
+      const rebuilt = await ctx.compute.rebuildCad(sourceStep, workerOps);
+      if (
+        rebuilt.sourceSha256 !== session.sourceSha256 ||
+        rebuilt.metadata.appliedOpsCount !== workerOps.length
+      ) {
+        throw new AppError(
+          502,
+          'compute_invalid_response',
+          'CAD replay did not match the source and edits.',
+        );
+      }
+      const current = partsById(rebuilt.metadata);
+      for (const id of specs.keys()) {
+        if (current.get(id)?.name !== previous.get(id)?.name) {
+          throw badRequest('The fabrication target changed during replay.', 'invalid_part_target');
+        }
+      }
+      const metadata = { ...rebuilt.metadata, appliedOpsCount: opsWithIds.length };
 
       const keys = revisionArtifactKeys(project.id, session.id);
       await writeUnpublishedArtifacts([
@@ -457,7 +586,7 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
       const updated = await ctx.db.transaction(async (tx) => {
         const [published] = await tx
           .update(cadSessions)
-          .set({ ...keys, ops: opsWithIds, metadata: rebuilt.metadata, updatedAt: new Date() })
+          .set({ ...keys, ops: opsWithIds, metadata, updatedAt: new Date() })
           .where(
             and(
               eq(cadSessions.id, session.id),
@@ -496,18 +625,25 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
     async (req) => {
       const project = await requireProject(req.params.id, req.auth!.user);
       const session = await requireSession(project.id, req.params.sessionId);
-      if (req.query.revision) verifyArtifactRevision(session, req.query.revision);
+      const revision = req.query.revision;
+      verifyArtifactRevision(session, revision);
       const rows = await ctx.db
         .select()
         .from(cadExports)
         .where(
           and(
             eq(cadExports.sessionId, session.id),
-            req.query.revision ? eq(cadExports.revisionId, req.query.revision) : undefined,
+            revision ? eq(cadExports.revisionId, revision) : undefined,
           ),
         )
         .orderBy(desc(cadExports.createdAt));
-      return { exports: rows.map(toCadExportDto) };
+      // Keep legacy drawings in the full history, not in a verified revision view.
+      const snapshot = revision && { modelRevision: revision, partSchedule: scheduleFor(session) };
+      return {
+        exports: rows
+          .filter((row) => !snapshot || matchesSheetSnapshot(row.drawing, snapshot))
+          .map((row) => toCadExportDto(row, revision)),
+      };
     },
   );
 
@@ -522,8 +658,10 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
 
       const currentStep = await ctx.storage.get(session.currentStepKey);
       const appliedMaterials = buildAppliedMaterialsMap(session.metadata);
-      const options: SheetExportRequest = {
+      const options: SheetExportRequest & SheetSnapshot = {
         ...input,
+        modelRevision: revisionId,
+        partSchedule: scheduleFor(session),
         title: input.title ?? session.name,
         projectName: input.projectName ?? project.name,
         author: input.author ?? req.auth!.user.name,
@@ -531,7 +669,13 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
 
       const exported = await ctx.compute.exportSheet(currentStep, appliedMaterials, options);
       const drawing = persistedDrawingSchema.safeParse(exported.meta);
-      if (!drawing.success) {
+      if (
+        !drawing.success ||
+        !matchesSheetSnapshot(exported.meta, options) ||
+        drawing.data.revision !== options.revision ||
+        exported.format !== options.format ||
+        drawing.data.format !== options.format
+      ) {
         throw new AppError(
           502,
           'compute_invalid_response',
@@ -541,42 +685,72 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
       const exportId = randomUUID();
       const safeName = session.name.replace(/[^a-zA-Z0-9_-]/g, '_');
       const layoutLabel = exported.format === 'dxf' ? 'model-space' : options.sheetSize;
-      const filename = `${safeName}-${options.purpose}-${layoutLabel}.${exported.format}`;
+      const filename = `${safeName}-${revisionId.slice(0, 12)}-${options.purpose}-${layoutLabel}.${exported.format}`;
       const fileKey = `sheets/${project.id}/${session.id}/${exportId}.${exported.format}`;
       await ctx.storage.put(fileKey, exported.file);
 
-      const [created] = await ctx.db
-        .insert(cadExports)
-        .values({
-          id: exportId,
-          sessionId: session.id,
-          projectId: project.id,
-          format: exported.format,
-          filename,
-          projection: options.projection,
-          sheetSize: options.sheetSize,
-          purpose: options.purpose,
-          fileKey,
-          revisionId,
-          drawing: drawing.data,
-          createdBy: req.auth!.user.id,
-        })
-        .returning();
-      if (!created) throw new Error('Failed to insert CAD export');
-
-      await audit(ctx.db, {
-        actorId: req.auth!.user.id,
-        action: 'cad.sheet.export',
-        targetType: 'cad_export',
-        targetId: created.id,
-        metadata: { projectId: project.id, sessionId: session.id, format: exported.format },
+      // Lock only for publication. A revision change during compute/storage
+      // invalidates this result even when both revisions have identical geometry.
+      const created = await ctx.db.transaction(async (tx) => {
+        const [current] = await tx
+          .select({ id: cadSessions.id })
+          .from(cadSessions)
+          .where(
+            and(
+              eq(cadSessions.id, session.id),
+              eq(cadSessions.currentStepKey, session.currentStepKey),
+              eq(cadSessions.currentGlbKey, session.currentGlbKey),
+            ),
+          )
+          .for('update');
+        if (!current) return undefined;
+        const [row] = await tx
+          .insert(cadExports)
+          .values({
+            id: exportId,
+            sessionId: session.id,
+            projectId: project.id,
+            format: exported.format,
+            filename,
+            projection: options.projection,
+            sheetSize: options.sheetSize,
+            purpose: options.purpose,
+            fileKey,
+            revisionId,
+            drawing: drawing.data,
+            createdBy: req.auth!.user.id,
+          })
+          .returning();
+        if (!row) throw new Error('Failed to insert CAD export');
+        await audit(tx, {
+          actorId: req.auth!.user.id,
+          action: 'cad.sheet.export',
+          targetType: 'cad_export',
+          targetId: row.id,
+          metadata: {
+            projectId: project.id,
+            sessionId: session.id,
+            format: exported.format,
+            revisionId,
+          },
+        });
+        return row;
       });
+      if (!created) {
+        await discardUnpublishedArtifacts([fileKey]);
+        throw staleRevision();
+      }
 
-      return reply.status(201).send({ export: toCadExportDto(created), meta: exported.meta });
+      return reply
+        .status(201)
+        .send({ export: toCadExportDto(created, revisionId), meta: exported.meta });
     },
   );
 
-  app.get<{ Params: { id: string; sessionId: string; exportId: string } }>(
+  app.get<{
+    Params: { id: string; sessionId: string; exportId: string };
+    Querystring: { revision?: string };
+  }>(
     '/projects/:id/cad/sessions/:sessionId/sheets/:exportId',
     { preHandler: ctx.requirePermission('cad:read') },
     async (req, reply) => {
@@ -589,6 +763,16 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
         .where(and(eq(cadExports.id, req.params.exportId), eq(cadExports.sessionId, session.id)))
         .limit(1);
       if (!row) throw notFound('Sheet export not found');
+      if (req.query.revision !== undefined) {
+        verifyArtifactRevision(session, req.query.revision);
+        const snapshot = { modelRevision: req.query.revision, partSchedule: scheduleFor(session) };
+        if (
+          row.revisionId !== snapshot.modelRevision ||
+          !matchesSheetSnapshot(row.drawing, snapshot)
+        ) {
+          throw staleRevision();
+        }
+      }
 
       const buf = await ctx.storage.get(row.fileKey);
       const mime =
@@ -600,6 +784,7 @@ export function registerCadRoutes(app: FastifyInstance, ctx: AppContext) {
       return reply
         .header('content-type', mime)
         .header('content-disposition', `attachment; filename="${row.filename}"`)
+        .header('cache-control', 'no-store')
         .send(buf);
     },
   );

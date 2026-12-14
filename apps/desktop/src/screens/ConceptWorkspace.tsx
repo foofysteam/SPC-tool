@@ -1,6 +1,8 @@
 import { lazy, Suspense, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
   filterCompatibleOptions,
+  formatScrews,
+  stockThicknessSchema,
   type AssetDto,
   type AssetKind,
   type ConceptDto,
@@ -16,6 +18,7 @@ import {
 import { MAX_CONCEPT_PDF_PAGES, PdfIngestPanel } from '../components/PdfIngestPanel';
 import { ScaleCalibrator } from '../components/ScaleCalibrator';
 import { StudioFilePicker } from '../components/StudioFilePicker';
+import { draftScrews, GaugeField, readScrews, ScrewFields } from '../components/studio/SpecFields';
 import { ViewportBoundary } from '../components/ViewportBoundary';
 import { ApiRequestError, assetsApi, conceptsApi, dfmApi, kbApi } from '../lib/api';
 import { useAuth } from '../state/auth';
@@ -266,7 +269,9 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
   const [archetypeChoice, setArchetype] = useState('halo_channel_letter');
   const [environment, setEnvironment] = useState<'indoor' | 'outdoor'>('outdoor');
   const [materialChoice, setMaterial] = useState('ss-304');
-  const [thicknessChoice, setThickness] = useState(1.5);
+  const [thicknessChoice, setThickness] = useState('1.5');
+  const [screwDraft, setScrewDraft] = useState(() => draftScrews());
+  const shopInputs = useRef<HTMLDetailsElement>(null);
   const [finishChoice, setFinish] = useState('brushed-metal');
   const [ledChoice, setLed] = useState('');
   const [dimensions, setDimensions] = useState({ width: '1800', height: '450', depth: '50' });
@@ -392,9 +397,9 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     ) ?? [];
   const finish = finishes.find((f) => f.id === finishChoice) ?? finishes[0];
   const led = compatible?.ledModules.find((l) => l.id === ledChoice);
-  const thicknessMm = material?.thicknessesMm.includes(thicknessChoice)
-    ? thicknessChoice
-    : (material?.thicknessesMm[0] ?? 0);
+  const thicknessMm = Number(thicknessChoice);
+  const screws = readScrews(screwDraft);
+  const gaugeValid = stockThicknessSchema.safeParse(thicknessMm).success;
   const input: DfmCheckInput = {
     archetypeId: archetype?.id ?? '',
     environment,
@@ -405,6 +410,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     },
     materialId: material?.id ?? '',
     thicknessMm,
+    screws: screws.data,
     finishId: finish?.id ?? '',
     ledModuleId: led?.id ?? null,
     processIds,
@@ -414,7 +420,13 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     (n) => Number.isFinite(n) && n > 0,
   );
   const validSpec =
-    positiveDimensions && !!archetype && !!material && !!finish && processIds.length > 0;
+    positiveDimensions &&
+    !!archetype &&
+    !!material &&
+    !!finish &&
+    processIds.length > 0 &&
+    gaugeValid &&
+    screws.success;
   const staleEstimate =
     !!adopted &&
     (site?.id !== adopted.assetId ||
@@ -439,6 +451,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     : 'Manual design dimensions · not survey measurements';
   const checkStamp = JSON.stringify([
     input,
+    screws.success ? null : screwDraft,
     adopted?.assetId,
     adopted?.calibration.calibratedAt,
     kb?.version,
@@ -466,6 +479,27 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
     finish?.placeholderSpec ||
     led?.placeholderSpec ||
     (catalog && processIds.some((id) => catalog.machines[MACHINES[id]].placeholderSpec));
+
+  function editShopInputs(saved?: DfmCheckInput) {
+    if (saved) {
+      setArchetype(saved.archetypeId);
+      setEnvironment(saved.environment);
+      setMaterial(saved.materialId);
+      setFinish(saved.finishId);
+      setThickness(String(saved.thicknessMm));
+      setScrewDraft(draftScrews(saved.screws));
+      setLed(saved.ledModuleId ?? '');
+      setProcesses(saved.processIds);
+      setSeamSplit(!!saved.allowSeamSplit);
+      setCheck(null);
+      setCheckError('');
+    }
+    const section = shopInputs.current;
+    if (section) {
+      section.open = true;
+      section.querySelector('select')?.focus();
+    }
+  }
 
   function refreshAssets() {
     setAssetError('');
@@ -778,7 +812,45 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                         />
                       )}
                     <div>{c.prompt}</div>
-                    <details open={c.status === 'compiled_only' || undefined}>
+                    {c.referenceSummary?.shopSpec && (
+                      <div className="spec-receipt">
+                        <div>
+                          <strong>Saved shop inputs</strong>
+                          <p>
+                            {c.referenceSummary.shopSpec.thicknessMm} mm ·{' '}
+                            {c.referenceSummary.shopSpec.materialId.replaceAll('-', ' ')} ·{' '}
+                            {c.referenceSummary.shopSpec.finishId.replaceAll('-', ' ')}
+                          </p>
+                          <p>
+                            {formatScrews(
+                              c.referenceSummary.shopSpec.screws ?? { mode: 'unspecified' },
+                            )}
+                          </p>
+                        </div>
+                        {kb && kb.version === c.kbVersion ? (
+                          <button
+                            type="button"
+                            className="btn ghost"
+                            disabled={!!generating || checking}
+                            onClick={() => editShopInputs(c.referenceSummary.shopSpec)}
+                          >
+                            Reuse shop inputs
+                          </button>
+                        ) : (
+                          <span className="small">
+                            Original shop catalog unavailable. Review these inputs manually.
+                          </span>
+                        )}
+                        <small>
+                          Shop inputs only · current dimensions and references stay unchanged.
+                        </small>
+                      </div>
+                    )}
+                    <details
+                      open={
+                        (c.status === 'compiled_only' && !c.referenceSummary?.shopSpec) || undefined
+                      }
+                    >
                       <summary>Compiled prompt · {c.promptCompiler}</summary>
                       <p className="concepts-text">{c.compiledPrompt}</p>
                       {c.negativeConstraints && (
@@ -1210,7 +1282,7 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
             )}
           </section>
           <section className="form-stack">
-            <h2>Shop review (DFM)</h2>
+            <h2>Stock &amp; screws</h2>
             {!kb &&
               (kbError ? (
                 <Message
@@ -1225,44 +1297,46 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
               ))}
             {catalog && (
               <>
-                <details className="concepts-disclosure">
-                  <summary>Materials &amp; shop inputs</summary>
+                <details className="concepts-disclosure spec-disclosure" ref={shopInputs}>
+                  <summary>
+                    Materials &amp; shop inputs
+                    <span>
+                      {material?.name ?? 'Choose material'} ·{' '}
+                      {gaugeValid ? `${thicknessMm} mm` : 'Enter thickness'}
+                    </span>
+                    <span>
+                      {screws.success ? formatScrews(screws.data) : 'Complete screw fields'}
+                    </span>
+                  </summary>
                   <div className="form-stack">
-                    <label>
-                      Artifact archetype
-                      <select
-                        value={archetype?.id ?? ''}
-                        onChange={(e) => setArchetype(e.target.value)}
-                      >
-                        {catalog.archetypes.map((a) => (
-                          <option key={a.id} value={a.id}>
-                            {a.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
                     <div className="two-col">
+                      <label>
+                        Sign type
+                        <select
+                          value={archetype?.id ?? ''}
+                          onChange={(e) => {
+                            setArchetype(e.target.value);
+                            setThickness('');
+                          }}
+                        >
+                          {catalog.archetypes.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
                       <label>
                         Environment
                         <select
                           value={environment}
-                          onChange={(e) => setEnvironment(e.target.value as typeof environment)}
+                          onChange={(e) => {
+                            setEnvironment(e.target.value as typeof environment);
+                            setThickness('');
+                          }}
                         >
                           <option value="outdoor">Outdoor</option>
                           <option value="indoor">Indoor</option>
-                        </select>
-                      </label>
-                      <label>
-                        Thickness (mm)
-                        <select
-                          value={thicknessMm}
-                          onChange={(e) => setThickness(Number(e.target.value))}
-                        >
-                          {material?.thicknessesMm.map((t) => (
-                            <option key={t} value={t}>
-                              {t} mm
-                            </option>
-                          ))}
                         </select>
                       </label>
                     </div>
@@ -1270,7 +1344,10 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                       Substrate material
                       <select
                         value={material?.id ?? ''}
-                        onChange={(e) => setMaterial(e.target.value)}
+                        onChange={(e) => {
+                          setMaterial(e.target.value);
+                          setThickness('');
+                        }}
                       >
                         {!material && <option value="">No compatible material</option>}
                         {compatible?.materials.map((m) => (
@@ -1280,6 +1357,11 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                         ))}
                       </select>
                     </label>
+                    <GaugeField
+                      gauges={material?.thicknessesMm ?? []}
+                      value={thicknessChoice}
+                      onChange={setThickness}
+                    />
                     <label>
                       Finish
                       <select value={finish?.id ?? ''} onChange={(e) => setFinish(e.target.value)}>
@@ -1291,6 +1373,11 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                         ))}
                       </select>
                     </label>
+                    <ScrewFields draft={screwDraft} onChange={setScrewDraft} />
+                    <p className="small muted">
+                      Concept intent only. Use CAD to set individual part specs. Presets are not
+                      recommendations.
+                    </p>
                     <label>
                       LED illumination
                       <select value={led?.id ?? ''} onChange={(e) => setLed(e.target.value)}>
@@ -1334,6 +1421,15 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                     </label>
                   </div>
                 </details>
+                {!validSpec && (
+                  <button type="button" className="btn ghost" onClick={() => editShopInputs()}>
+                    Complete shop inputs
+                  </button>
+                )}
+                <p className="muted small">
+                  Compile or generate to save these inputs with this concept.
+                </p>
+                <h2>Shop review (DFM)</h2>
                 <button
                   className="btn ghost"
                   disabled={!validSpec || checking}
@@ -1377,7 +1473,8 @@ function ProjectConcepts({ projectId, project }: ConceptWorkspaceProps) {
                   </p>
                 )}
                 <p className="muted small">
-                  Not checked: site survey, installation and fabrication approval
+                  Not checked: site survey, installation and fabrication approval, screw fit and
+                  retention
                   {skipped.length ? `, ${skipped.join(', ')}` : ''}.
                 </p>
               </>

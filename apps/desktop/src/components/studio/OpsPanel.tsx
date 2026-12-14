@@ -1,5 +1,6 @@
 import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { CadOp, CadSessionDto, MaterialProfileDto, PlanarFaceMetadata } from '@spc/shared';
+import { formatScrews } from '@spc/shared';
 import './cad-panels.css';
 
 export type ApplyCadOps = (nextOps: CadOp[]) => Promise<void | boolean>;
@@ -599,6 +600,8 @@ function describeOp(op: CadOp, materials: MaterialProfileDto[]) {
       return `Target envelope ${op.targetX ?? '—'} × ${op.targetY ?? '—'} × ${op.targetZ ?? '—'} mm`;
     case 'material_swap':
       return `${op.faceId ?? op.partId ?? 'Unknown target'} → ${materials.find((m) => m.id === op.materialId)?.name ?? op.materialId}${op.customHex ? ` · ${op.customHex}` : ''}`;
+    case 'part_spec':
+      return `${op.partId} · ${op.spec.stock ? `${op.spec.stock} · ${op.spec.thicknessMm} mm` : 'Stock not specified'} · ${formatScrews(op.spec.screws)}`;
     case 'cutout':
       return `Recorded: ${op.shape} · ${op.faceId} · U ${exactNumber(op.xMm)} mm · V ${exactNumber(op.yMm)} mm · ${op.throughAll ? 'Through part' : `${op.depthMm ?? 'Unknown'} mm blind depth`}`;
     case 'artwork':
@@ -711,7 +714,13 @@ function SessionOpsPanel({
           <ol className="cad-panel-history">
             {session.ops.map((op, index) => (
               <li key={`${index}:${op.id ?? op.type}`}>
-                <strong>{op.type === 'material_swap' ? 'Material' : op.type}</strong>
+                <strong>
+                  {op.type === 'material_swap'
+                    ? 'Finish'
+                    : op.type === 'part_spec'
+                      ? 'Part specs'
+                      : op.type}
+                </strong>
                 <p>{describeOp(op, materials)}</p>
               </li>
             ))}

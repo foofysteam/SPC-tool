@@ -26,7 +26,7 @@ const VIEWS: Array<{ id: View; label: string; caption: string; description: stri
     id: 'cad',
     label: 'CAD',
     caption: 'Model workspace',
-    description: 'Inspect STEP geometry, make edits and assign finishes.',
+    description: 'Edit STEP geometry, specify stock and screws, then assign visual finishes.',
   },
   {
     id: 'outputs',

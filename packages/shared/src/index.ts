@@ -3,6 +3,7 @@ export * from './auth';
 export * from './admin';
 export * from './model-router';
 export * from './kb';
+export * from './fabrication';
 export * from './dfm';
 export * from './calibration';
 export * from './assets';

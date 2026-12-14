@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import {
   cadComputeMetadataSchema,
   sheetComputeMetadataSchema,
@@ -7,6 +8,7 @@ import {
   type MaterialProfileDto,
   type SampleStepDto,
   type SheetExportRequest,
+  type SheetSnapshot,
 } from '@spc/shared';
 import { z } from 'zod';
 import { AppError } from './errors';
@@ -19,6 +21,8 @@ const ingestResponseSchema = z.object({
 });
 const rebuildResponseSchema = ingestResponseSchema.extend({ stepBase64: base64File });
 const sampleResponseSchema = rebuildResponseSchema.extend({ filename: z.string().min(1) });
+type WorkerOp = Exclude<CadOp, { type: 'part_spec' }>;
+type SheetOptions = SheetExportRequest & SheetSnapshot;
 const sheetResponseSchema = z.object({
   format: sheetExportFormatSchema,
   fileBase64: base64File,
@@ -27,6 +31,16 @@ const sheetResponseSchema = z.object({
 
 function invalidComputeResponse(path: string) {
   return new AppError(502, 'compute_invalid_response', `Invalid CAD worker response for ${path}.`);
+}
+
+export function matchesSheetSnapshot(
+  meta: Record<string, unknown> | null,
+  snapshot: SheetSnapshot,
+) {
+  return (
+    meta?.modelRevision === snapshot.modelRevision &&
+    isDeepStrictEqual(meta.partSchedule, snapshot.partSchedule)
+  );
 }
 
 export interface ComputeRenderJob {
@@ -60,12 +74,12 @@ export interface ComputeClient {
   ): Promise<{ sourceSha256: string; metadata: CadMetadata; glb: Buffer }>;
   rebuildCad(
     sourceStep: Buffer,
-    ops: CadOp[],
+    ops: WorkerOp[],
   ): Promise<{ sourceSha256: string; metadata: CadMetadata; step: Buffer; glb: Buffer }>;
   exportSheet(
     step: Buffer,
     appliedMaterials: Record<string, Record<string, unknown>>,
-    options: SheetExportRequest,
+    options: SheetOptions,
   ): Promise<{ format: 'dxf' | 'pdf' | 'svg'; file: Buffer; meta: Record<string, unknown> }>;
   submitRender(input: {
     glb: Buffer;
@@ -171,7 +185,7 @@ export class HttpComputeClient implements ComputeClient {
     };
   }
 
-  async rebuildCad(sourceStep: Buffer, ops: CadOp[]) {
+  async rebuildCad(sourceStep: Buffer, ops: WorkerOp[]) {
     const res = await this.requestValidated('/cad/rebuild', rebuildResponseSchema, {
       sourceStepBase64: sourceStep.toString('base64'),
       ops,
@@ -188,7 +202,7 @@ export class HttpComputeClient implements ComputeClient {
   async exportSheet(
     step: Buffer,
     appliedMaterials: Record<string, Record<string, unknown>>,
-    options: SheetExportRequest,
+    options: SheetOptions,
   ) {
     const res = await this.requestValidated('/cad/sheet', sheetResponseSchema, {
       stepBase64: step.toString('base64'),
@@ -198,6 +212,8 @@ export class HttpComputeClient implements ComputeClient {
     const { meta } = res;
     const modelSpace = options.format === 'dxf';
     if (
+      !matchesSheetSnapshot(meta, options) ||
+      meta.revision !== options.revision ||
       res.format !== options.format ||
       meta.format !== options.format ||
       meta.paperSize !== (modelSpace ? null : options.sheetSize) ||
@@ -205,7 +221,6 @@ export class HttpComputeClient implements ComputeClient {
       (modelSpace && meta.scaleRatio !== '1:1') ||
       meta.sheetMode !== options.purpose ||
       meta.projection !== options.projection ||
-      meta.revision !== options.revision ||
       (options.title !== undefined && meta.title !== options.title) ||
       Object.hasOwn(meta.views, 'iso') !== options.includeIsometric
     ) {

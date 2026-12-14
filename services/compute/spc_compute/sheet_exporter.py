@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import math
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Shape
 from reportlab.lib.colors import HexColor
 from reportlab.lib.units import mm as RL_MM
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen import canvas as rl_canvas
 
 from .cad_engine import PartRecord, _compound_from_parts, load_step_parts
@@ -51,6 +53,9 @@ PAPER_SIZES_MM: dict[str, tuple[float, float]] = {
 
 STANDARD_SCALES = [1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 15.0, 20.0, 25.0, 50.0, 100.0]
 PAGE_VIEW_GAP_MM = 22.0
+SCHEDULE_ROW_MM = 6.0
+SCHEDULE_BASE_WIDTH_MM = 396.0  # A3 inside the 12 mm inset on both sides.
+PLOT_PART_LIMIT = 8
 
 
 @dataclass
@@ -180,28 +185,113 @@ def _compute_views(shape: TopoDS_Shape, include_iso: bool = True) -> dict[str, P
     return views
 
 
-def _material_schedule_lines(
+def _schedule_metadata(options: dict[str, Any]) -> dict[str, Any]:
+    return {key: options[key] for key in ("partSchedule", "modelRevision") if key in options}
+
+
+def _part_schedule(
+    options: dict[str, Any],
     parts: list[PartRecord],
     applied_materials: dict[str, dict[str, Any]] | None,
-) -> list[dict[str, str]]:
-    rows: list[dict[str, str]] = []
+) -> list[dict[str, Any]]:
+    # A STEP round trip can regroup solids. Never join Studio rows to those solids.
+    if "partSchedule" in options:
+        return options["partSchedule"]
+
     applied = applied_materials or {}
-    for idx, p in enumerate(parts, start=1):
-        entry = applied.get(f"part:{p.part_id}")
-        mat_id = entry["materialId"] if entry else p.material_id
-        mat = get_material(mat_id)
-        box = Bnd_Box()
-        BRepBndLib.AddOptimal_s(p.shape, box)
-        xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
-        rows.append(
-            {
-                "item": str(idx),
-                "part": p.name[:24],
-                "material": mat.name[:32],
-                "dims": f"{xmax - xmin:.1f} x {ymax - ymin:.1f} x {zmax - zmin:.1f} mm",
-            }
-        )
-    return rows
+    return [
+        {
+            "partId": p.part_id,
+            "name": p.name,
+            "finish": get_material(applied.get(f"part:{p.part_id}", {}).get("materialId", p.material_id)).name,
+            "stock": None,
+            "thicknessMm": None,
+            "screws": {"mode": "unspecified"},
+        }
+        for p in parts
+    ]
+
+
+def _schedule_cells(row: dict[str, Any]) -> tuple[str, ...]:
+    screws = row["screws"]
+    if screws["mode"] == "specified":
+        hardware = f"{screws['size']} x {screws['lengthMm']} mm / qty {screws['count']}"
+    else:
+        hardware = {"none": "None", "unspecified": "Unspecified"}[screws["mode"]]
+    return (
+        f"[{row['partId']}] {row['name']}",
+        row["stock"] or "Unspecified",
+        "Unspecified" if row["thicknessMm"] is None else f"{row['thicknessMm']} mm",
+        hardware,
+        row["finish"] or "Unspecified",
+    )
+
+
+def _add_schedule(
+    msp: Modelspace, rows: list[dict[str, Any]], model_revision: str | None,
+    x: float, bottom: float, width: float, *, model_space: bool = False,
+) -> None:
+    """Shared review table above the title block; DXF has room for all rows."""
+    shown = rows if model_space else rows[:PLOT_PART_LIMIT]
+    abbreviated = False
+    scale = width / SCHEDULE_BASE_WIDTH_MM if model_space else 1.0
+    pitch = SCHEDULE_ROW_MM * scale
+    top = bottom + pitch * (len(shown) + 2)
+    layer = {"layer": "TITLE_BLOCK"}
+
+    def text(value: str, left: float, baseline: float, size: float, *, bold: bool = False) -> None:
+        if model_space:
+            # DXF TEXT height is cap height. FIT fixes the span even with font substitution.
+            span = stringWidth(value, "Helvetica-Bold" if bold else "Courier", size)
+            entity = msp.add_text(value, height=size * 0.73, dxfattribs=layer)
+            entity.set_placement((left, baseline), (left + span, baseline), align=TextEntityAlignment.FIT)
+        else:
+            entity = msp.add_text(value, height=size, dxfattribs={
+                "style": "PlotBold" if bold else "PlotMono", "insert": (left, baseline),
+            })
+            entity.rgb = RGB.from_hex("#0f172a" if bold else "#334155")
+
+    columns = (
+        ("PART ID / NAME", 0.20), ("STOCK MATERIAL", 0.25), ("THICKNESS", 0.09),
+        ("SCREWS: SIZE x LENGTH / COUNT", 0.26), ("FINISH (VISUAL)", 0.20),
+    )
+    for i in range(len(shown) + 2):
+        y = top - i * pitch
+        msp.add_line((x, y), (x + width, y), dxfattribs=layer)
+    left = x
+    for column, (heading, fraction) in enumerate(columns):
+        cell_width = width * fraction
+        if column:
+            msp.add_line((left, bottom), (left, top - pitch), dxfattribs=layer)
+        text(heading, left + 2 * scale, top - 1.66 * pitch, 2.5 * scale, bold=True)
+        left += cell_width
+
+    # Fixed-pitch rows leave room for 40 stock and 24 screw-size characters on A3.
+    size = 2.8 * scale
+    advance = stringWidth("M", "Courier", size)
+    for i, row in enumerate(shown):
+        left = x
+        for value, (_, fraction) in zip(_schedule_cells(row), columns, strict=True):
+            # Mark substitutions too: PDF's base font cannot encode arbitrary Unicode.
+            printable = "".join(c if c.isprintable() else "?" for c in value)
+            printable = printable.encode("cp1252", "replace").decode("cp1252")
+            capacity = int((width * fraction - 5 * scale) / advance)
+            if len(printable) > capacity:
+                printable = printable[:capacity - 3] + "..."
+            abbreviated |= printable != value
+            text(printable, left + 2 * scale, top - (i + 2.66) * pitch, size)
+            left += width * fraction
+
+    revision = model_revision[:8] if model_revision else "Unspecified"
+    status = f"PART SCHEDULE  |  MODEL REV: {revision}  |  Shop review only. Hardware not modelled; fit unchecked."
+    if abbreviated or len(shown) < len(rows):
+        status += f"     PARTIAL ({len(shown)} of {len(rows)} parts)"
+        if abbreviated:
+            status += " - Some fields abbreviated"
+        status += " - See complete parts list in Studio."
+    elif not rows:
+        status += "     No parts listed."
+    text(status, x + 2 * scale, top - 0.66 * pitch, 2.65 * scale, bold=True)
 
 
 def _pick_sheet_scale(
@@ -267,12 +357,18 @@ def _mode_label(mode: str) -> str:
     return "PERMIT DRAFT" if mode == "permit" else "FABRICATION HANDOFF"
 
 
-def _drawing_notes(mode: str, area_m2: float, options: dict[str, Any]) -> str:
+def _drawing_notes(mode: str, area_m2: float, options: dict[str, Any]) -> list[str]:
     if mode == "permit":
         elevation = options.get("elevationAboveGradeMm")
         elev_note = "" if elevation is None else f" Elevation: {float(elevation):.0f} mm."
-        return f"Sign area: {area_m2:.3f} m².{elev_note} Verify jurisdiction, elevation, attachment and specifications."
-    return "Drawing for shop review. Verify material, tolerances and fabrication details before production."
+        return [
+            f"Sign area: {area_m2:.3f} m².{elev_note}",
+            "Verify jurisdiction, elevation, attachment and specifications.",
+        ]
+    return [
+        "Drawing for shop review.",
+        "Verify material, tolerances and fabrication details before production.",
+    ]
 
 
 def _add_view_polylines(
@@ -409,49 +505,40 @@ def export_sheet_dxf(
     total_w = max(front_pos[0] + front.width, side_pos[0] + side.width, iso_pos[0] + (views["iso"].width if "iso" in views else 0.0))
     total_h = max(top_pos[1] + top.height, front_pos[1] + front.height, side_pos[1] + side.height, iso_pos[1] + (views["iso"].height if "iso" in views else 0.0))
     margin = max(40.0, gap)
-    tb_h = max(55.0, total_h * 0.18)
-    bx0, by0 = -margin, -margin - tb_h
-    bx1, by1 = total_w + margin, total_h + margin
+    rows = _part_schedule(options, parts, applied_materials)
+    width = max(SCHEDULE_BASE_WIDTH_MM, total_w + 2 * margin)
+    schedule_h = SCHEDULE_ROW_MM * (len(rows) + 2) * width / SCHEDULE_BASE_WIDTH_MM
+    tb_h = width * 0.09
+    bx0, by0 = -margin, -margin - schedule_h - tb_h
+    bx1, by1 = bx0 + width, total_h + margin
     msp.add_lwpolyline(
         [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1), (bx0, by0)],
         dxfattribs={"layer": "TITLE_BLOCK"},
     )
-    # Title block box bottom-right
-    tb_w = min(bx1 - bx0, max(180.0, (bx1 - bx0) * 0.45))
-    tx0 = bx1 - tb_w
-    msp.add_lwpolyline(
-        [(tx0, by0), (bx1, by0), (bx1, by0 + tb_h), (tx0, by0 + tb_h), (tx0, by0)],
-        dxfattribs={"layer": "TITLE_BLOCK"},
-    )
+    msp.add_line((bx0, by0 + tb_h), (bx1, by0 + tb_h), dxfattribs={"layer": "TITLE_BLOCK"})
+    _add_schedule(msp, rows, options.get("modelRevision"), bx0, by0 + tb_h, width, model_space=True)
+
     project_name = str(options.get("projectName") or "SpaceCrafter Project")
     dwg_no = str(options.get("drawingNumber") or "SPC-001")
     mode_lbl = _mode_label(sheet_mode)
     proj_lbl = "3RD ANGLE PROJECTION" if projection == "third_angle" else "1ST ANGLE PROJECTION"
-    th = max(3.5, tb_h * 0.14)
-    msp.add_text(
+    title_lines = (
         f"SPACECRAFTER STUDIO  |  {mode_lbl}",
-        height=th,
-        dxfattribs={"layer": "TITLE_BLOCK", "insert": (tx0 + 6.0, by0 + tb_h - th * 1.8)},
-    )
-    msp.add_text(
         f"TITLE: {title}   |   PROJECT: {project_name}",
-        height=th * 0.85,
-        dxfattribs={"layer": "TITLE_BLOCK", "insert": (tx0 + 6.0, by0 + tb_h - th * 3.5)},
-    )
-    msp.add_text(
         f"DWG: {dwg_no}  REV: {rev}  UNITS: MM (1:1)  ENV: {dx:.1f}x{dy:.1f}x{dz:.1f} mm",
-        height=th * 0.8,
-        dxfattribs={"layer": "TITLE_BLOCK", "insert": (tx0 + 6.0, by0 + tb_h - th * 5.0)},
-    )
-    msp.add_text(
         f"{proj_lbl} | 1:1 MODEL-SPACE PROJECTION, NOT CNC CUT PATHS",
-        height=th * 0.65,
-        dxfattribs={"layer": "TITLE_BLOCK", "insert": (tx0 + 6.0, by0 + tb_h - th * 6.25)},
     )
+    for i, value in enumerate(title_lines):
+        y = by0 + tb_h * (0.80 - i * 0.22)
+        height = tb_h * (0.12 if i == 0 else 0.095)
+        entity = msp.add_text(value, height=height, dxfattribs={"layer": "TITLE_BLOCK"})
+        span = min(width - 12, stringWidth(value, "Helvetica", height / 0.73))
+        entity.set_placement((bx0 + 6, y), (bx0 + 6 + span, y), align=TextEntityAlignment.FIT)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc.saveas(str(output_path))
     return {
+        **_schedule_metadata(options),
         "contractVersion": 1,
         "format": "dxf",
         "scaleRatio": "1:1",
@@ -488,10 +575,12 @@ def _build_plot_document(
 
     margin = 10.0
     title_block_h = 46.0
+    rows = _part_schedule(options, parts, applied_materials)
+    schedule_h = SCHEDULE_ROW_MM * (min(len(rows), PLOT_PART_LIMIT) + 2)
     draw_x0 = margin + 4.0
-    draw_y0 = margin + 4.0 + title_block_h + 6.0
+    draw_y0 = margin + 4.0 + title_block_h + schedule_h + 6.0
     draw_w = page_w - 2 * margin - 8.0
-    draw_h = page_h - 2 * margin - title_block_h - 10.0
+    draw_h = page_h - 2 * margin - title_block_h - schedule_h - 10.0
 
     scale = _pick_sheet_scale(front, top, side, draw_w, draw_h, views.get("iso"), projection)
     inv_s = 1.0 / scale
@@ -535,6 +624,7 @@ def _build_plot_document(
     ):
         doc.layers.add(name, lineweight=weight, linetype=linetype).rgb = RGB.from_hex(color)
     doc.styles.new("PlotBold", dxfattribs={"font": "Helvetica-Bold"})
+    doc.styles.new("PlotMono", dxfattribs={"font": "Courier"})
 
     def line(start, end, layer: str) -> None:
         msp.add_line(start, end, dxfattribs={"layer": layer})
@@ -594,20 +684,19 @@ def _build_plot_document(
     right = page_w - inset
     msp.add_solid([(inset, inset), (right, inset), (inset, tb_top), (right, tb_top)]).rgb = RGB.from_hex("#f8fafc")
     rectangle(inset, inset, tb_w, title_block_h, "#111827", 40)
+    _add_schedule(msp, rows, options.get("modelRevision"), inset, tb_top, tb_w)
     col2_x = inset + tb_w * 0.42
     col3_x = col2_x + tb_w * 0.30
     for x in (col2_x, col3_x):
         msp.add_line((x, inset), (x, tb_top), dxfattribs={"lineweight": 35}).rgb = RGB.from_hex("#334155")
 
     area_m2 = (dx * dz) / 1_000_000.0
-    note = _drawing_notes(sheet_mode, area_m2, options)
+    notes = _drawing_notes(sheet_mode, area_m2, options)
     if options.get("notes"):
-        note = f"{note} {options['notes']}"
-    label("MATERIAL & FINISH SCHEDULE", inset + 3, tb_top - 5, 2.9, "#0f172a", bold=True)
-    for idx, row in enumerate(_material_schedule_lines(parts, applied_materials)[:4]):
-        label(f"#{row['item']} {row['part']}: {row['material']} ({row['dims']})",
-              inset + 3, tb_top - 9.5 - idx * 4.6, 2.5)
-    label(note[:118], inset + 3, inset + 4.5, 2.4, "#475569")
+        notes.extend(textwrap.wrap(str(options["notes"]), width=62, max_lines=5, placeholder="..."))
+    label("DRAWING NOTES", inset + 3, tb_top - 5, 2.9, "#0f172a", bold=True)
+    for idx, value in enumerate(notes):
+        label(value, inset + 3, tb_top - 11 - idx * 5, 2.4, "#475569")
 
     c2x = col2_x + 4
     third_angle = projection == "third_angle"
@@ -637,6 +726,7 @@ def _build_plot_document(
     label(f"DRAWN BY: {author[:26]}", c3x, tb_top - 40.5, 2.5, "#475569")
 
     meta = {
+        **_schedule_metadata(options),
         "contractVersion": 1,
         "format": fmt,
         "scaleRatio": f"1:{scale:g}",
@@ -719,6 +809,9 @@ def _render_plot_svg(doc: Drawing, page: layout.Page, backend: _SheetSVGBackend)
                 text.set("transform", f"rotate({-entity.dxf.rotation:g} {x:g} {y:g})")
             if entity.dxf.style == "PlotBold":
                 text.set("font-weight", "bold")
+            elif entity.dxf.style == "PlotMono":
+                text.set("font-family", "Courier, monospace")
+                text.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             text.text = entity.dxf.text
         elif entity.dxf.handle in backend.outlines:
             root.append(backend.outlines[entity.dxf.handle])
@@ -842,7 +935,8 @@ def export_sheet_pdf(
         c.translate(point.x, point.y)
         c.rotate(entity.dxf.rotation)
         c.setFillColor(HexColor(RGB(*entity.rgb).to_hex()))
-        c.setFont("Helvetica-Bold" if entity.dxf.style == "PlotBold" else "Helvetica", entity.dxf.height)
+        font = {"PlotBold": "Helvetica-Bold", "PlotMono": "Courier"}.get(entity.dxf.style, "Helvetica")
+        c.setFont(font, entity.dxf.height)
         draw_text = c.drawCentredString if align == TextEntityAlignment.CENTER else c.drawString
         draw_text(0, 0, entity.dxf.text)
         c.restoreState()

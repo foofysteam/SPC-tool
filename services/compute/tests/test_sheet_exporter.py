@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree as ET
@@ -47,8 +48,10 @@ def test_dxf_export_true_one_to_one_scale_and_layers(tmp_path: Path) -> None:
             "revision": "B",
         },
         output_path=dxf_path,
+        applied_materials={"part:part_0": {"materialId": "powder_coat_black"}},
     )
 
+    assert "partSchedule" not in meta and "modelRevision" not in meta
     assert meta["scaleRatio"] == "1:1"
     assert meta["units"] == "mm"
     assert meta["bboxMm"] == [600.0, 12.0, 220.0]
@@ -69,6 +72,9 @@ def test_dxf_export_true_one_to_one_scale_and_layers(tmp_path: Path) -> None:
     labels = [e.dxf.text for e in msp if e.dxftype() == "TEXT"]
     assert any("1:1 MODEL-SPACE PROJECTION, NOT CNC CUT PATHS" in label for label in labels)
     assert any("REV: B" in label for label in labels)
+    assert "FINISH (VISUAL)" in labels
+    assert "Powder Coat Matte Black (RAL 9005)" in labels
+    assert labels.count("Unspecified") == 3  # stock, thickness and screws, not bounding-box guesses
     dims = [e for e in msp if e.dxftype() == "DIMENSION"]
     assert sorted(e.get_measurement() for e in dims) == pytest.approx([12.0, 220.0, 600.0])
 
@@ -118,6 +124,9 @@ def test_svg_and_pdf_permit_sheet_exports(tmp_path: Path) -> None:
     assert "240.0 mm" in svg_text
     assert "3RD ANGLE PROJECTION" in svg_text
     assert "3200 mm" in svg_text
+    assert "STOCK MATERIAL" in svg_text and "FINISH (VISUAL)" in svg_text
+    assert "MATERIAL &amp; FINISH SCHEDULE" not in svg_text
+    assert ">Unspecified<" in svg_text
     assert svg_meta["paperSize"] == "A3"
 
     pdf_path = tmp_path / "permit.pdf"
@@ -247,3 +256,105 @@ def test_plot_omits_disabled_hidden_and_isometric_layers(tmp_path: Path) -> None
         assert strokes
         hidden_color = pytest.approx(HIDDEN_COLOR, abs=1e-6)
         assert all(path["stroking_color"] != hidden_color for path in strokes)
+
+
+def _artifact_text(path: Path) -> str:
+    if path.suffix == ".pdf":
+        with pypdfium2.PdfDocument(path) as pdf:
+            assert len(pdf) == 1
+            return pdf[0].get_textpage().get_text_bounded()
+    if path.suffix == ".dxf":
+        doc = ezdxf.readfile(path)
+        return "\n".join(e.dxf.text for e in doc.modelspace().query("TEXT"))
+    return "\n".join(node.text for node in ET.parse(path).findall(".//{*}text") if node.text)
+
+
+def _pdf_part_rows(path: Path) -> list[list[str]]:
+    with pdfplumber.open(path) as pdf:
+        # Ignore the merged cells spanning the title block's extra dividers.
+        return [
+            [cell for cell in row if cell is not None]
+            for row in pdf.pages[0].extract_table()
+            if row[0] and row[0].startswith("[part_")
+        ]
+
+
+@pytest.mark.parametrize("fmt", ["pdf", "svg", "dxf"])
+def test_review_schedule_uses_studio_parts_not_step_solids(tmp_path: Path, fmt: str) -> None:
+    # Intentionally different IDs, names, finishes and row count from the reimport.
+    step = generate_sample_step("channel_sign_plate", tmp_path / "plate.step")
+    artifact = tmp_path / f"review.{fmt}"
+    schedule = [
+        {
+            "partId": "part_7", "name": "Back & trim", "finish": "Satin black",
+            "stock": "Aluminium 5052", "thicknessMm": 1.25,
+            "screws": {"mode": "specified", "size": "M4", "lengthMm": 16.5, "count": 12},
+        },
+        {
+            "partId": "part_2", "name": "Diffuser", "finish": "Frosted",
+            "stock": "Cast acrylic", "thicknessMm": None, "screws": {"mode": "none"},
+        },
+        {
+            "partId": "part_9", "name": "Edge", "finish": "Brushed",
+            "stock": None, "thicknessMm": 2, "screws": {"mode": "unspecified"},
+        },
+    ]
+    revision = "01234567-89ab-cdef-fedc-ba9876543210"
+    meta = generate_orthographic_sheet(
+        step, {"format": fmt, "partSchedule": deepcopy(schedule), "modelRevision": revision, "revision": "E"},
+        artifact, applied_materials={"part:part_0": {"materialId": "powder_coat_white"}},
+    )
+    assert meta["partSchedule"] == schedule and meta["modelRevision"] == revision
+    assert meta["bboxMm"] == [600, 12, 220]
+    text = _artifact_text(artifact)
+    for expected in (
+        "MODEL REV: 01234567", "REV: E", "Shop review only", "Hardware not modelled; fit unchecked",
+        "STOCK MATERIAL", "THICKNESS", "SCREWS", "FINISH (VISUAL)",
+        "[part_7] Back & trim", "Aluminium 5052", "1.25 mm", "M4 x 16.5 mm / qty 12", "Satin black",
+        "[part_2] Diffuser", "Cast acrylic", "None", "Frosted", "[part_9] Edge", "2 mm", "Brushed",
+    ):
+        assert expected in text
+    assert text.count("Unspecified") == 3
+    for unexpected in ("PARTIAL", revision, "part_0", "Powder Coat", "SignBackplate"):
+        assert unexpected not in text
+    if fmt == "pdf":
+        # PDF text is searchable and each value actually lands in its own row and column.
+        assert _pdf_part_rows(artifact) == [
+            ["[part_7] Back & trim", "Aluminium 5052", "1.25 mm", "M4 x 16.5 mm / qty 12", "Satin black"],
+            ["[part_2] Diffuser", "Cast acrylic", "Unspecified", "None", "Frosted"],
+            ["[part_9] Edge", "Unspecified", "2 mm", "Unspecified", "Brushed"],
+        ]
+
+
+@pytest.mark.parametrize("fmt", ["pdf", "svg", "dxf"])
+def test_full_width_specs_and_partial_schedule_are_explicit(tmp_path: Path, fmt: str) -> None:
+    step = generate_sample_step("layered_lightbox", tmp_path / "assembly.step")
+    path = tmp_path / f"large.{fmt}"
+    rows = [
+        {
+            "partId": f"part_{i}", "name": f"Panel {i}", "finish": "White",
+            "stock": "W" * 40, "thicknessMm": 2.35,
+            "screws": {"mode": "specified", "size": "M" * 24, "lengthMm": 123.45, "count": 9999},
+        }
+        for i in range(12)
+    ]
+    # Exercise each partial condition in isolation (SVG: row limit, DXF: long name) and together.
+    if fmt != "svg":
+        rows[0]["name"] = "W" * 80
+    meta = generate_orthographic_sheet(step, {"format": fmt, "partSchedule": deepcopy(rows)}, path)
+    assert meta["partSchedule"] == rows
+    assert "modelRevision" not in meta
+    text = _artifact_text(path)
+    count = 12 if fmt == "dxf" else 8
+    assert text.count("W" * 40) == count
+    assert text.count("M" * 24 + " x 123.45 mm / qty 9999") == count
+    assert ("..." in text) == (fmt != "svg")
+    assert ("Some fields abbreviated" in text) == (fmt != "svg")
+    assert f"PARTIAL ({count} of 12 parts)" in text
+    assert "complete parts list in Studio" in text
+    assert ("Panel 11" in text) == (fmt == "dxf")
+    if fmt == "pdf":
+        table = _pdf_part_rows(path)
+        assert len(table) == count
+        assert table[0][0].endswith("...")
+        assert table[0][1:] == ["W" * 40, "2.35 mm", "M" * 24 + " x 123.45 mm / qty 9999", "White"]
