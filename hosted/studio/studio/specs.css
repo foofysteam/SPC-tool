@@ -1,0 +1,97 @@
+.spec-gauge {
+  display: grid;
+  gap: 4px;
+}
+.spec-buttons,
+.spec-gauge-row,
+.spec-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.spec-gauge-row input[type='number'] {
+  width: 6.25rem;
+  flex: 1 1 5rem;
+}
+.spec-presets {
+  gap: 3px;
+}
+.spec-presets button,
+.spec-modes span {
+  font:
+    600 0.78rem/1.3 system-ui,
+    sans-serif;
+  background: #f4f6f1;
+  color: #364d44;
+  border: 1px solid #b7c6bb;
+  border-radius: 5px;
+  padding: 6px;
+  min-width: 30px;
+  min-height: 32px;
+  cursor: pointer;
+}
+.spec-presets button:hover,
+.spec-modes label:hover span {
+  border-color: var(--sc-accent);
+}
+.spec-presets button[aria-pressed='true'],
+.spec-modes input:checked + span {
+  color: #16493d;
+  background: #e1efe5;
+  border-color: #28645b;
+  box-shadow: inset 0 0 0 1px #28645b;
+}
+.sc-app fieldset.spec-screws {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.spec-screws legend {
+  padding: 0 0 5px;
+  color: var(--sc-ink);
+  font-weight: 600;
+  font-size: 0.8rem;
+}
+.spec-modes,
+.spec-dimensions {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr 0.9fr;
+  gap: 4px;
+}
+.spec-modes label {
+  position: relative;
+  text-align: center;
+}
+.spec-modes input[type='radio'] {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.spec-modes input:focus-visible + span {
+  outline: 3px solid #087c67;
+  outline-offset: 2px;
+}
+.spec-dimensions {
+  grid-template-columns: 1.3fr 1fr 0.7fr;
+  align-items: end;
+  gap: 8px;
+}
+.spec-invalid {
+  color: #8c3232;
+  font-size: 0.79rem;
+  line-height: 1.35;
+}
+@media (forced-colors: active) {
+  .spec-modes input:checked + span,
+  .spec-presets button[aria-pressed='true'] {
+    outline: 2px solid Highlight;
+  }
+}
