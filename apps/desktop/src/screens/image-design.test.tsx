@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ImageDesignWorkspace } from './ImageDesignWorkspace';
@@ -174,6 +174,9 @@ describe('image design workspace', () => {
       />,
     );
     const file = new File([new Uint8Array([0xff, 0xd8, 0xff])], 'shop.jpg', { type: '' });
+    Object.defineProperty(file, 'arrayBuffer', {
+      value: async () => new Uint8Array([0xff, 0xd8, 0xff]).buffer,
+    });
     fireEvent.drop(screen.getByText(/PNG, JPEG or WebP/).closest('.sc-file-picker')!, {
       dataTransfer: { types: ['Files'], files: [file] },
     });
@@ -182,5 +185,12 @@ describe('image design workspace', () => {
       'blob:preview',
     );
     expect(URL.createObjectURL).toHaveBeenCalledWith(file);
+    await waitFor(() =>
+      expect(propose).toHaveBeenCalledWith('token', 'p1', {
+        filename: 'shop.jpg',
+        mimeType: 'application/octet-stream',
+        dataBase64: '/9j/',
+      }),
+    );
   });
 });

@@ -115,6 +115,23 @@ describe('pixel image design reading', () => {
     expect(result.inferred.artworkRegions.length).toBeGreaterThan(0);
   });
 
+  it('keeps a rounded dark frame outline instead of filling its bounding box', async () => {
+    const image = await sharp(
+      Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="700" height="420">
+        <rect width="700" height="420" fill="#eceff2"/>
+        <rect x="120" y="110" width="460" height="200" rx="56" ry="56" fill="#1c1f26"/>
+        <rect x="168" y="148" width="364" height="124" rx="36" ry="36" fill="#f4f7fb"/>
+        <rect x="220" y="198" width="260" height="18" fill="#2563a8"/>
+      </svg>`),
+    )
+      .png()
+      .toBuffer();
+    const result = await analyzeDesignImage(image, 'image/png', 'flat-plate.png');
+    expect(result.inferred.productType).toBe('dimensional_sign');
+    expect(result.inferred.nestedFrame).toBe(true);
+    expect(result.inferred.outline).toBe('rounded_rectangle');
+  });
+
   it('extracts a photographed sign from a dominant plain background', async () => {
     const plate = await sharp({
       create: { width: 360, height: 140, channels: 3, background: { r: 200, g: 206, b: 214 } },

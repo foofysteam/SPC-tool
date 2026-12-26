@@ -217,6 +217,38 @@ function componentBox(component: Component) {
   };
 }
 
+function maskForComponent(source: boolean[], component: Component, width: number, height: number) {
+  const mask = Array.from({ length: width * height }, () => false);
+  let seed = -1;
+  for (let y = component.minY; y <= component.maxY && seed < 0; y++) {
+    for (let x = component.minX; x <= component.maxX; x++) {
+      const index = y * width + x;
+      if (source[index]) {
+        seed = index;
+        break;
+      }
+    }
+  }
+  if (seed < 0) return mask;
+  const stack = [seed];
+  mask[seed] = true;
+  const dirs = [1, -1, width, -width];
+  while (stack.length) {
+    const index = stack.pop()!;
+    const x = index % width;
+    const y = Math.floor(index / width);
+    for (const delta of dirs) {
+      const next = index + delta;
+      if (next < 0 || next >= source.length || mask[next] || !source[next]) continue;
+      const nx = next % width;
+      if (Math.abs(nx - x) + Math.abs(Math.floor(next / width) - y) !== 1) continue;
+      mask[next] = true;
+      stack.push(next);
+    }
+  }
+  return mask;
+}
+
 function insetBox(part: Component, frac: number) {
   const width = part.maxX - part.minX + 1;
   const height = part.maxY - part.minY + 1;
@@ -324,11 +356,7 @@ export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filen
     };
     ringMean = candidate.color;
     innerMean = sampledInner;
-    signMask = pixels.map((_, index) => {
-      const x = index % info.width;
-      const y = Math.floor(index / info.width);
-      return x >= sign.minX && x <= sign.maxX && y >= sign.minY && y <= sign.maxY;
-    });
+    signMask = maskForComponent(contrastingMask, candidate, info.width, info.height);
     break;
   }
 

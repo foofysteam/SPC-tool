@@ -178,11 +178,7 @@ export function ImageDesignWorkspace({
     setHeightMm('');
     setDepthMm('');
     setBusy('Reading the image locally…');
-    const nextPreview = URL.createObjectURL(file);
-    setPreviewUrl((current) => {
-      if (current?.startsWith('blob:')) URL.revokeObjectURL(current);
-      return nextPreview;
-    });
+    setPreviewUrl(URL.createObjectURL(file));
     try {
       const buffer = await file.arrayBuffer();
       const dataBase64 = base64(buffer);
@@ -202,10 +198,7 @@ export function ImageDesignWorkspace({
       setParts(draftsFromProposal(next, next.inferred.productType));
       setConfirmed(false);
     } catch (error) {
-      setPreviewUrl((current) => {
-        if (current?.startsWith('blob:')) URL.revokeObjectURL(current);
-        return undefined;
-      });
+      setPreviewUrl(undefined);
       setFailure(message(error, 'Couldn’t read that image. Try another PNG, JPEG or WebP file.'));
     } finally {
       setBusy(undefined);
