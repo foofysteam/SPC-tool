@@ -5,7 +5,7 @@
 // On the published host, functions use the web signature (export async function GET(request)), so pass that web Request. The Node form, getIdentity(req) with req.headers a plain object, is for local servers such as http.createServer or Express; a bare Headers object or headers object also works.
 // Locally, with neither CURSOR_APP_ID nor VERCEL set, a request without the header reads as the simulated viewer in ./identity.dev (simulated: true, empty token). A deployed app never takes that branch.
 
-import { DEV_VIEWER } from "./identity.dev.js";
+import { DEV_VIEWER } from "./identity.dev";
 
 const IDENTITY_HEADER = "x-cursor-identity-v2";
 const DEFAULT_ISSUER = "https://api.cursor.com/apps/identity";
