@@ -3,6 +3,7 @@ import { and, eq } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import {
   IMAGE_DESIGN_NOTICE,
+  artworkPlacementFromRegion,
   buildImageDesignSchema,
   proposeImageDesignSchema,
   sampleIdForProduct,
@@ -14,6 +15,7 @@ import {
 import { canAccessProject } from '../access';
 import type { AppContext } from '../app';
 import { audit } from '../audit';
+import { fabricationReview } from '../cad-fabrication-review';
 import { assets, cadSessions, projects } from '../db/schema';
 import { AppError, badRequest, notFound } from '../errors';
 import { analyzeDesignImage } from '../image-design-analyze';
@@ -39,7 +41,7 @@ function toCadSessionDto(row: typeof cadSessions.$inferSelect): CadSessionDto {
     sourceFilename: row.sourceFilename,
     sourceSha256: row.sourceSha256,
     ops: row.ops,
-    metadata: row.metadata,
+    metadata: fabricationReview(row.metadata, row.ops),
     glbUrl: `${base}/glb?revision=${revisionId}`,
     stepUrl: `${base}/step?revision=${revisionId}`,
     sourceStepUrl: `${base}/source-step`,
@@ -55,6 +57,9 @@ function frontFace(metadata: CadMetadata) {
     const aFront = Math.abs(a.face.normal[1]);
     const bFront = Math.abs(b.face.normal[1]);
     if (bFront !== aFront) return bFront - aFront;
+    // These templates face -Y. Prefer the front-most plane so a smaller diffuser
+    // wins over the larger cabinet face behind it.
+    if (a.face.origin[1] !== b.face.origin[1]) return a.face.origin[1] - b.face.origin[1];
     return b.face.areaMm2 - a.face.areaMm2;
   })[0];
 }
@@ -99,33 +104,39 @@ export function registerImageDesignRoutes(app: FastifyInstance, ctx: AppContext)
         input.filename.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'design.png';
       const storageKey = `org/${project.orgId}/projects/${project.id}/assets/${id}-${safeName}`;
       const stored = await ctx.storage.putObject(storageKey, bytes, analysis.mimeType);
-      const [created] = await ctx.db
-        .insert(assets)
-        .values({
-          id,
-          projectId: project.id,
-          orgId: project.orgId,
-          uploadedBy: req.auth!.user.id,
-          kind: 'style_ref',
-          filename: input.filename,
-          mimeType: analysis.mimeType,
-          sizeBytes: stored.sizeBytes,
-          sha256: stored.sha256,
-          storageKey,
-          widthPx: analysis.widthPx,
-          heightPx: analysis.heightPx,
-          status: 'ready',
-          metadata: {
-            notes: IMAGE_DESIGN_NOTICE,
-            imageDesign: {
-              analyzer: analysis.analyzer,
-              liveAi: false,
-              inferred: analysis.inferred,
+      let created: typeof assets.$inferSelect | undefined;
+      try {
+        [created] = await ctx.db
+          .insert(assets)
+          .values({
+            id,
+            projectId: project.id,
+            orgId: project.orgId,
+            uploadedBy: req.auth!.user.id,
+            kind: 'style_ref',
+            filename: input.filename,
+            mimeType: analysis.mimeType,
+            sizeBytes: stored.sizeBytes,
+            sha256: stored.sha256,
+            storageKey,
+            widthPx: analysis.widthPx,
+            heightPx: analysis.heightPx,
+            status: 'ready',
+            metadata: {
+              notes: IMAGE_DESIGN_NOTICE,
+              imageDesign: {
+                analyzer: analysis.analyzer,
+                liveAi: false,
+                inferred: analysis.inferred,
+              },
             },
-          },
-        })
-        .returning();
-      if (!created) throw new Error('Failed to store design image');
+          })
+          .returning();
+        if (!created) throw new Error('Failed to store design image');
+      } catch (error) {
+        await ctx.storage.deleteObject(storageKey).catch(() => undefined);
+        throw error;
+      }
 
       await audit(ctx.db, {
         actorId: req.auth!.user.id,
@@ -213,69 +224,120 @@ export function registerImageDesignRoutes(app: FastifyInstance, ctx: AppContext)
       }
 
       let metadata = rebuilt.metadata;
-      let step = rebuilt.step;
-      let glb = rebuilt.glb;
-      const ops: CadOp[] = [...geometryOps];
-
-      if (input.artworkText) {
-        const target = frontFace(metadata);
-        if (target) {
-          const artwork: WorkerOp = {
+      const artworkOps: WorkerOp[] = [];
+      const target = frontFace(metadata);
+      const inferredRegions = asset.metadata.imageDesign.inferred.artworkRegions ?? [];
+      if (target && inferredRegions.length > 0) {
+        const faceWidth = Math.max(1, target.face.bounds2d.uMax - target.face.bounds2d.uMin);
+        const faceHeight = Math.max(1, target.face.bounds2d.vMax - target.face.bounds2d.vMin);
+        for (const region of inferredRegions) {
+          const placed = artworkPlacementFromRegion(region, faceWidth, faceHeight);
+          artworkOps.push({
             id: `art_${randomUUID().slice(0, 8)}`,
             type: 'artwork',
             partId: target.part.partId,
             faceId: target.face.faceId,
-            source: 'text',
+            source: 'svg',
             mode: 'emboss',
-            text: input.artworkText,
-            fontSizeMm: Math.max(12, Math.min(80, input.heightMm * 0.18)),
-            xMm: 0,
-            yMm: 0,
-            depthMm: 1,
-          };
-          const withArt = await ctx.compute.rebuildCad(sample.step, [...geometryOps, artwork]);
-          metadata = withArt.metadata;
-          step = withArt.step;
-          glb = withArt.glb;
-          ops.push(artwork);
+            svgContent: placed.svgContent,
+            widthMm: placed.widthMm,
+            fontSizeMm: 40,
+            xMm: placed.xMm,
+            yMm: placed.yMm,
+            depthMm: 1.2,
+          });
         }
       }
-
-      for (const [index, part] of metadata.parts.entries()) {
-        ops.push({
-          id: `spec_${randomUUID().slice(0, 8)}`,
-          type: 'part_spec',
-          partId: part.partId,
-          spec: input.parts[index]!.spec,
+      if (input.artworkText && target) {
+        artworkOps.push({
+          id: `art_${randomUUID().slice(0, 8)}`,
+          type: 'artwork',
+          partId: target.part.partId,
+          faceId: target.face.faceId,
+          source: 'text',
+          mode: 'emboss',
+          text: input.artworkText,
+          fontSizeMm: Math.max(12, Math.min(80, input.heightMm * 0.18)),
+          xMm: 0,
+          yMm: 0,
+          depthMm: 1,
         });
       }
+
+      let step = rebuilt.step;
+      let glb = rebuilt.glb;
+      if (artworkOps.length > 0) {
+        const withArt = await ctx.compute.rebuildCad(sample.step, [...geometryOps, ...artworkOps]);
+        if (withArt.sourceSha256 !== sample.sourceSha256) {
+          throw new AppError(
+            502,
+            'compute_invalid_response',
+            'CAD replay did not match the source.',
+          );
+        }
+        metadata = withArt.metadata;
+        step = withArt.step;
+        glb = withArt.glb;
+      }
+
+      // Bake the image-derived model into the source STEP. SVG artwork cannot stay in
+      // the replay stack because later CAD edits reject unverified SVG operations.
+      const ingested = await ctx.compute.ingestStep(
+        `${input.productType === 'flat_sign' ? 'flat-sign' : 'dimensional-sign'}-from-image.step`,
+        step,
+      );
+      metadata = ingested.metadata;
+      glb = ingested.glb;
+
+      const ops: CadOp[] = metadata.parts.flatMap((part, index) => {
+        const spec = input.parts[index]?.spec;
+        if (!spec) return [];
+        return [
+          {
+            id: `spec_${randomUUID().slice(0, 8)}`,
+            type: 'part_spec' as const,
+            partId: part.partId,
+            spec,
+          },
+        ];
+      });
 
       const keys = {
         currentStepKey: `cad/${project.id}/${sessionId}/revisions/${randomUUID()}/model.step`,
         currentGlbKey: `cad/${project.id}/${sessionId}/revisions/${randomUUID()}/model.glb`,
       };
       await writeArtifacts([
-        [sourceStepKey, sample.step],
+        [sourceStepKey, step],
         [keys.currentStepKey, step],
         [keys.currentGlbKey, glb],
       ]);
 
-      const [created] = await ctx.db
-        .insert(cadSessions)
-        .values({
-          id: sessionId,
-          projectId: project.id,
-          name: `${input.productType === 'flat_sign' ? 'Flat sign' : 'Dimensional sign'} from ${asset.filename}`,
-          sourceFilename: sample.filename,
-          sourceSha256: sample.sourceSha256,
-          sourceStepKey,
-          ...keys,
-          ops,
-          metadata: { ...metadata, appliedOpsCount: ops.length },
-          createdBy: req.auth!.user.id,
-        })
-        .returning();
-      if (!created) throw new Error('Failed to insert CAD session');
+      let created: typeof cadSessions.$inferSelect | undefined;
+      try {
+        [created] = await ctx.db
+          .insert(cadSessions)
+          .values({
+            id: sessionId,
+            projectId: project.id,
+            name: `${input.productType === 'flat_sign' ? 'Flat sign' : 'Dimensional sign'} from ${asset.filename}`,
+            sourceFilename: `${input.productType}-from-image.step`,
+            sourceSha256: ingested.sourceSha256,
+            sourceStepKey,
+            ...keys,
+            ops,
+            metadata: { ...metadata, appliedOpsCount: ops.length },
+            createdBy: req.auth!.user.id,
+          })
+          .returning();
+        if (!created) throw new Error('Failed to insert CAD session');
+      } catch (error) {
+        await Promise.allSettled(
+          [sourceStepKey, keys.currentStepKey, keys.currentGlbKey].map((key) =>
+            ctx.storage.deleteObject(key),
+          ),
+        );
+        throw error;
+      }
 
       await audit(ctx.db, {
         actorId: req.auth!.user.id,

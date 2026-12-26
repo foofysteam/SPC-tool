@@ -25,7 +25,7 @@ function plateMeta(ops: CadOp[] = []): CadMetadata {
             faceId: 'part_0_face_0',
             partId: 'part_0',
             normal: [0, -1, 0],
-            origin: [300, 0, 110],
+            origin: [300, -27.5, 110],
             uAxis: [1, 0, 0],
             vAxis: [0, 0, 1],
             bounds2d: { uMin: -300, uMax: 300, vMin: -110, vMax: 110 },
@@ -49,7 +49,20 @@ function lightboxMeta(ops: CadOp[] = []): CadMetadata {
     solidCount: 2,
     bbox: { min: [0, 0, 0], max: [500, 65, 240], size: [500, 65, 240] },
     parts: [
-      { ...plate.parts[0]!, partId: 'part_0', name: 'LightboxCabinet' },
+      {
+        ...plate.parts[0]!,
+        partId: 'part_0',
+        name: 'LightboxCabinet',
+        planarFaces: [
+          {
+            ...plate.parts[0]!.planarFaces[0]!,
+            faceId: 'part_0_face_0',
+            partId: 'part_0',
+            origin: [250, -27.5, 120],
+            areaMm2: 120000,
+          },
+        ],
+      },
       {
         ...plate.parts[0]!,
         partId: 'part_1',
@@ -60,11 +73,28 @@ function lightboxMeta(ops: CadOp[] = []): CadMetadata {
             ...plate.parts[0]!.planarFaces[0]!,
             faceId: 'part_1_face_0',
             partId: 'part_1',
+            origin: [250, -37.5, 120],
+            bounds2d: { uMin: -230, uMax: 230, vMin: -100, vMax: 100 },
+            areaMm2: 92000,
           },
         ],
       },
     ],
   };
+}
+
+const rebuildCalls: CadOp[][] = [];
+
+function applyOps(metadata: CadMetadata, ops: CadOp[]): CadMetadata {
+  const next = structuredClone(metadata);
+  for (const op of ops) {
+    if (op.type === 'material_swap') {
+      const part = next.parts.find((item) => item.partId === op.partId);
+      if (part) part.materialId = op.materialId;
+    }
+  }
+  next.appliedOpsCount = ops.filter((op) => op.type !== 'part_spec').length;
+  return next;
 }
 
 function fakeCompute(): ComputeClient {
@@ -141,15 +171,27 @@ function fakeCompute(): ComputeClient {
         metadata: sampleId === 'layered_lightbox' ? lightboxMeta() : plateMeta(),
       };
     },
-    async ingestStep() {
-      throw new Error('unused');
+    async ingestStep(_filename: string, step: Buffer) {
+      const sampleId = step.toString('utf8').includes('layered_lightbox')
+        ? 'layered_lightbox'
+        : 'channel_sign_plate';
+      const lastOps = rebuildCalls.at(-1) ?? [];
+      return {
+        sourceSha256: `sha-ingested:${sampleId}`,
+        metadata: applyOps(sampleId === 'layered_lightbox' ? lightboxMeta() : plateMeta(), lastOps),
+        glb: Buffer.from('glTF-ingest'),
+      };
     },
     async rebuildCad(sourceStep: Buffer, ops: CadOp[]) {
+      rebuildCalls.push(ops);
       const sampleId = sourceStep.toString('utf8').includes('layered_lightbox')
         ? 'layered_lightbox'
         : 'channel_sign_plate';
       const scale = ops.find((op) => op.type === 'scale');
-      const metadata = sampleId === 'layered_lightbox' ? lightboxMeta(ops) : plateMeta(ops);
+      const metadata = applyOps(
+        sampleId === 'layered_lightbox' ? lightboxMeta(ops) : plateMeta(ops),
+        ops,
+      );
       if (scale?.type === 'scale' && scale.mode === 'target_dims') {
         metadata.bbox.size = [scale.targetX ?? 1, scale.targetY ?? 1, scale.targetZ ?? 1];
       }
@@ -180,22 +222,50 @@ function fakeCompute(): ComputeClient {
 
 async function png(kind: 'flat' | 'dimensional') {
   if (kind === 'flat') {
-    return sharp({
-      create: { width: 600, height: 220, channels: 3, background: { r: 200, g: 206, b: 214 } },
+    const plate = await sharp({
+      create: { width: 520, height: 180, channels: 3, background: { r: 200, g: 206, b: 214 } },
     })
+      .png()
+      .toBuffer();
+    const bar = await sharp({
+      create: { width: 360, height: 22, channels: 3, background: { r: 31, g: 41, b: 51 } },
+    })
+      .png()
+      .toBuffer();
+    return sharp({
+      create: { width: 600, height: 220, channels: 3, background: { r: 232, g: 236, b: 240 } },
+    })
+      .composite([
+        { input: plate, left: 40, top: 20 },
+        { input: bar, left: 120, top: 88 },
+      ])
       .png()
       .toBuffer();
   }
   const canvas = sharp({
-    create: { width: 500, height: 240, channels: 3, background: { r: 28, g: 31, b: 38 } },
+    create: { width: 500, height: 240, channels: 3, background: { r: 18, g: 22, b: 30 } },
   });
+  const cabinet = await sharp({
+    create: { width: 460, height: 200, channels: 3, background: { r: 28, g: 31, b: 38 } },
+  })
+    .png()
+    .toBuffer();
   const face = await sharp({
-    create: { width: 420, height: 170, channels: 3, background: { r: 244, g: 247, b: 251 } },
+    create: { width: 380, height: 130, channels: 3, background: { r: 244, g: 247, b: 251 } },
+  })
+    .png()
+    .toBuffer();
+  const bar = await sharp({
+    create: { width: 260, height: 18, channels: 3, background: { r: 37, g: 99, b: 168 } },
   })
     .png()
     .toBuffer();
   return canvas
-    .composite([{ input: face, left: 40, top: 35 }])
+    .composite([
+      { input: cabinet, left: 20, top: 20 },
+      { input: face, left: 60, top: 55 },
+      { input: bar, left: 120, top: 108 },
+    ])
     .png()
     .toBuffer();
 }
@@ -205,6 +275,7 @@ let projectId: string;
 const storage = new LocalPrivateStorageDriver(':memory:', 'tests-only', 'http://localhost');
 
 beforeAll(async () => {
+  rebuildCalls.length = 0;
   env = await createTestEnv({}, { computeClient: fakeCompute(), storage });
   const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
     name: 'Image Org',
@@ -230,7 +301,7 @@ describe('image to editable fabrication design', () => {
       'POST',
       `/v1/projects/${projectId}/image-designs/propose`,
       {
-        filename: 'lobby-flat-plate.png',
+        filename: 'dimensional-lightbox-concept.png',
         mimeType: 'image/png',
         dataBase64: image.toString('base64'),
       },
@@ -239,7 +310,10 @@ describe('image to editable fabrication design', () => {
     expect(proposed.json.proposal.liveAi).toBe(false);
     expect(proposed.json.proposal.analyzer).toBe('deterministic-local');
     expect(proposed.json.proposal.inferred.productType).toBe('flat_sign');
+    expect(proposed.json.proposal.inferred.productTypeReason).not.toMatch(/filename/i);
     expect(proposed.json.proposal.inferred.artworkText).toBeNull();
+    expect(proposed.json.proposal.inferred.artworkRegions.length).toBeGreaterThan(0);
+    expect(proposed.json.proposal.inferred.nestedFrame).toBe(false);
     expect(proposed.json.proposal.notice).toMatch(/does not determine exact geometry/);
 
     const refused = await env.api(
@@ -275,13 +349,16 @@ describe('image to editable fabrication design', () => {
       'POST',
       `/v1/projects/${projectId}/image-designs/propose`,
       {
-        filename: 'halo-lightbox.png',
+        filename: 'flat-plate-concept.png',
         mimeType: 'image/png',
         dataBase64: image.toString('base64'),
       },
     );
     expect(proposed.status).toBe(201);
     expect(proposed.json.proposal.inferred.productType).toBe('dimensional_sign');
+    expect(proposed.json.proposal.inferred.productTypeReason).not.toMatch(/filename/i);
+    expect(proposed.json.proposal.inferred.nestedFrame).toBe(true);
+    expect(proposed.json.proposal.inferred.artworkRegions.length).toBeGreaterThan(0);
 
     const built = await env.api(
       env.adminToken,
@@ -312,8 +389,31 @@ describe('image to editable fabrication design', () => {
       },
     );
     expect(built.status).toBe(201);
-    expect(built.json.session.ops.some((op: CadOp) => op.type === 'scale')).toBe(true);
     expect(built.json.session.ops.filter((op: CadOp) => op.type === 'part_spec')).toHaveLength(2);
-    expect(built.json.session.metadata.bbox.size).toEqual([900, 80, 400]);
+    expect(built.json.session.sourceSha256).toMatch(/^sha-ingested:/);
+    expect(
+      built.json.session.metadata.parts.map((part: { materialId: string }) => part.materialId),
+    ).toEqual(['powder_coat_black', 'frosted_opal_acrylic']);
+    expect(
+      built.json.session.metadata.dfmIssues.some(
+        (issue: { code: string }) => issue.code === 'fabrication_not_checked',
+      ),
+    ).toBe(true);
+    const artworkOps = rebuildCalls
+      .flat()
+      .filter((op): op is Extract<CadOp, { type: 'artwork' }> => op.type === 'artwork');
+    expect(artworkOps.length).toBeGreaterThan(0);
+    expect(artworkOps.every((op) => op.partId === 'part_1' && op.faceId === 'part_1_face_0')).toBe(
+      true,
+    );
+    const materialOps = rebuildCalls
+      .flat()
+      .filter((op): op is Extract<CadOp, { type: 'material_swap' }> => op.type === 'material_swap');
+    expect(materialOps.map((op) => [op.partId, op.materialId])).toEqual(
+      expect.arrayContaining([
+        ['part_0', 'powder_coat_black'],
+        ['part_1', 'frosted_opal_acrylic'],
+      ]),
+    );
   });
 });

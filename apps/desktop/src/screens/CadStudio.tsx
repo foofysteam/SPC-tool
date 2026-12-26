@@ -91,6 +91,7 @@ export function CadStudio({
   const [savedPart, setSavedPart] = useState<{ revision: string; id: string }>();
   const [attempt, setAttempt] = useState(0);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
+  const appliedPreferredSessionId = useRef<string | undefined>(undefined);
   const active =
     sessions.value?.find((session) => session.id === selectedId) ?? sessions.value?.[0];
   const alive = useRef(false);
@@ -120,9 +121,18 @@ export function CadStudio({
       ({ sessions: items }) => {
         if (!mounted) return;
         setSessions({ value: items, loading: false });
-        if (preferredSessionId && items.some((session) => session.id === preferredSessionId)) {
+        if (
+          preferredSessionId &&
+          preferredSessionId !== appliedPreferredSessionId.current &&
+          items.some((session) => session.id === preferredSessionId)
+        ) {
+          appliedPreferredSessionId.current = preferredSessionId;
           setSelectedId(preferredSessionId);
+          return;
         }
+        setSelectedId((current) =>
+          current && items.some((session) => session.id === current) ? current : items[0]?.id,
+        );
       },
       (e: unknown) => {
         if (mounted) setSessions({ issue: message(e, 'Models couldn’t load.'), loading: false });

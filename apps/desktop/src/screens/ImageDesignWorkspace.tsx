@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   IMAGE_DESIGN_NOTICE,
+  buildImageDesignSchema,
   hasPermission,
   type CadSessionDto,
   type ImageDesignProductType,
@@ -19,6 +20,8 @@ import {
 import { ApiRequestError, cadApi, imageDesignApi } from '../lib/api';
 import { useAuth } from '../state/auth';
 import './image-design.css';
+
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 type PartDraft = {
   role: string;
@@ -107,7 +110,7 @@ export function ImageDesignWorkspace({
 
   useEffect(() => {
     return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      if (previewUrl?.startsWith('blob:')) URL.revokeObjectURL(previewUrl);
     };
   }, [previewUrl]);
 
@@ -130,19 +133,30 @@ export function ImageDesignWorkspace({
   const inferred = proposal?.inferred;
   const readyToBuild = useMemo(() => {
     if (!proposal || !confirmed) return false;
-    const dims = [widthMm, heightMm, depthMm].map(Number);
-    if (dims.some((n) => !Number.isFinite(n) || n <= 0)) return false;
-    return parts.every((part) => {
+    const parsedParts = parts.map((part) => {
       const screws = readScrews(part.screws);
-      return (
-        part.materialId &&
-        part.stock.trim() &&
-        Number(part.thicknessMm) > 0 &&
-        screws.success &&
-        screws.data.mode !== 'unspecified'
-      );
+      if (!screws.success || screws.data.mode === 'unspecified') return undefined;
+      return {
+        materialId: part.materialId,
+        spec: {
+          stock: part.stock.trim(),
+          thicknessMm: Number(part.thicknessMm),
+          screws: screws.data,
+        },
+      };
     });
-  }, [proposal, confirmed, widthMm, heightMm, depthMm, parts]);
+    if (parsedParts.some((part) => !part)) return false;
+    return buildImageDesignSchema.safeParse({
+      assetId: proposal.assetId,
+      productType,
+      widthMm: Number(widthMm),
+      heightMm: Number(heightMm),
+      depthMm: Number(depthMm),
+      artworkText: artworkText.trim() || undefined,
+      manufacturingConfirmed: true,
+      parts: parsedParts,
+    }).success;
+  }, [proposal, confirmed, productType, widthMm, heightMm, depthMm, artworkText, parts]);
 
   async function propose(file: File) {
     if (!canWrite || busy) return;
@@ -150,16 +164,24 @@ export function ImageDesignWorkspace({
       setFailure('Drop a PNG, JPEG or WebP image.');
       return;
     }
+    if (!file.size || file.size > MAX_UPLOAD_BYTES) {
+      setFailure('Choose a non-empty PNG, JPEG or WebP no larger than 25 MiB.');
+      return;
+    }
     setFailure(undefined);
     setSession(undefined);
+    setProposal(undefined);
+    setParts([]);
+    setConfirmed(false);
+    setArtworkText('');
+    setWidthMm('');
+    setHeightMm('');
+    setDepthMm('');
     setBusy('Reading the image locally…');
     try {
-      const nextPreview = URL.createObjectURL(file);
-      setPreviewUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return nextPreview;
-      });
-      const dataBase64 = base64(await file.arrayBuffer());
+      const buffer = await file.arrayBuffer();
+      const dataBase64 = base64(buffer);
+      setPreviewUrl(`data:${file.type || 'image/png'};base64,${dataBase64}`);
       const { proposal: next } = await authed((token) =>
         imageDesignApi.propose(token, project.id, {
           filename: file.name,
@@ -176,6 +198,7 @@ export function ImageDesignWorkspace({
       setParts(draftsFromProposal(next, next.inferred.productType));
       setConfirmed(false);
     } catch (error) {
+      setPreviewUrl(undefined);
       setFailure(message(error, 'Couldn’t read that image. Try another PNG, JPEG or WebP file.'));
     } finally {
       setBusy(undefined);
@@ -186,7 +209,13 @@ export function ImageDesignWorkspace({
     if (!proposal) return;
     setProductType(next);
     setParts(draftsFromProposal(proposal, next));
-    setDepthMm(next === 'dimensional_sign' ? '65' : parts[0]?.thicknessMm || '3');
+    setDepthMm(
+      next === proposal.inferred.productType
+        ? String(proposal.inferred.depthMm)
+        : next === 'dimensional_sign'
+          ? '65'
+          : '12',
+    );
     setConfirmed(false);
   }
 
@@ -242,8 +271,9 @@ export function ImageDesignWorkspace({
       <section className="studio-card sc-image-drop">
         <h3>Drop a sign or product image</h3>
         <p>
-          Use a generated concept or a shop photo. Studio reads the file on this server and proposes
-          a starting template. It does not trace exact cut geometry from the picture.
+          Use a generated concept or a shop photo. Studio reads the visible pixels on this server
+          and proposes a starting CAD model from the sign shape and artwork it can see. It does not
+          trace exact cut geometry from the picture.
         </p>
         <StudioFilePicker
           label="Choose image"
@@ -273,10 +303,33 @@ export function ImageDesignWorkspace({
             <p className="sc-image-notice">{proposal.notice}</p>
             <div className="sc-image-review-grid">
               {previewUrl && (
-                <figure>
+                <figure className="sc-image-preview">
                   <img src={previewUrl} alt={`Uploaded design ${proposal.filename}`} />
+                  <svg
+                    className="sc-image-overlay"
+                    viewBox={`0 0 ${proposal.widthPx} ${proposal.heightPx}`}
+                    aria-hidden="true"
+                  >
+                    <rect
+                      x={inferred.signBoundsPx.x}
+                      y={inferred.signBoundsPx.y}
+                      width={inferred.signBoundsPx.width}
+                      height={inferred.signBoundsPx.height}
+                    />
+                    {inferred.artworkRegions.map((region, index) => (
+                      <rect
+                        key={`${region.x}-${region.y}-${index}`}
+                        className="sc-image-artwork"
+                        x={inferred.faceBoundsPx.x + region.x * inferred.faceBoundsPx.width}
+                        y={inferred.faceBoundsPx.y + region.y * inferred.faceBoundsPx.height}
+                        width={region.width * inferred.faceBoundsPx.width}
+                        height={region.height * inferred.faceBoundsPx.height}
+                      />
+                    ))}
+                  </svg>
                   <figcaption>
-                    {proposal.filename} · {proposal.widthPx} × {proposal.heightPx} px
+                    {proposal.filename} · {proposal.widthPx} × {proposal.heightPx} px · actual
+                    uploaded image
                   </figcaption>
                 </figure>
               )}
@@ -308,8 +361,21 @@ export function ImageDesignWorkspace({
                     <dd>{inferred.colorsHex.join(', ') || 'None sampled'}</dd>
                   </div>
                   <div>
-                    <dt>Artwork</dt>
-                    <dd>No lettering was read from the image. Type confirmed copy if needed.</dd>
+                    <dt>Inferred shape</dt>
+                    <dd>
+                      {inferred.outline === 'rounded_rectangle' ? 'Rounded rectangle' : 'Rectangle'}
+                      {inferred.nestedFrame ? ' with a nested face frame' : ' face'}. Sign bounds{' '}
+                      {inferred.signBoundsPx.width} × {inferred.signBoundsPx.height} px. Not a
+                      surveyed outline.
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Inferred artwork</dt>
+                    <dd>
+                      {inferred.artworkRegions.length
+                        ? `${inferred.artworkRegions.length} visible mark${inferred.artworkRegions.length === 1 ? '' : 's'} read from the pixels. Lettering was not recognised; type confirmed copy if needed.`
+                        : 'No distinct artwork marks were read from the pixels. Type confirmed copy if needed.'}
+                    </dd>
                   </div>
                   <div>
                     <dt>Hardware</dt>

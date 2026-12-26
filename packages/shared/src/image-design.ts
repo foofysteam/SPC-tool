@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { fabricationSpecSchema } from './fabrication';
 
 export const IMAGE_DESIGN_NOTICE =
-  'A photo or generated image does not determine exact geometry, hidden construction, or surveyed size. Studio proposes a starting CAD template from local image reading. Confirm real dimensions, materials, thickness and hardware before manufacturing use.';
+  'A photo or generated image does not determine exact geometry, hidden construction, or surveyed size. Studio proposes a starting CAD model from the visible pixels. Confirm real dimensions, materials, thickness and hardware before manufacturing use.';
 
 export const imageDesignProductTypeSchema = z.enum(['flat_sign', 'dimensional_sign']);
 export type ImageDesignProductType = z.infer<typeof imageDesignProductTypeSchema>;
@@ -12,6 +12,28 @@ export type ImageDesignAnalyzer = z.infer<typeof imageDesignAnalyzerSchema>;
 
 const hexColor = z.string().regex(/^#[0-9a-fA-F]{6}$/);
 const mm = z.number().positive().max(25000);
+const unit = z.number().min(0).max(1);
+
+export const imageDesignRegionSchema = z
+  .object({
+    x: unit,
+    y: unit,
+    width: z.number().positive().max(1),
+    height: z.number().positive().max(1),
+    colorHex: hexColor,
+  })
+  .strict();
+export type ImageDesignRegion = z.infer<typeof imageDesignRegionSchema>;
+
+export const imageDesignBoundsSchema = z
+  .object({
+    x: z.number().int().min(0),
+    y: z.number().int().min(0),
+    width: z.number().int().positive(),
+    height: z.number().int().positive(),
+  })
+  .strict();
+export type ImageDesignBounds = z.infer<typeof imageDesignBoundsSchema>;
 
 export const inferredImageDesignSchema = z
   .object({
@@ -23,6 +45,11 @@ export const inferredImageDesignSchema = z
     depthMm: mm,
     colorsHex: z.array(hexColor).max(6),
     artworkText: z.null(),
+    artworkRegions: z.array(imageDesignRegionSchema).max(8),
+    signBoundsPx: imageDesignBoundsSchema,
+    faceBoundsPx: imageDesignBoundsSchema,
+    outline: z.enum(['rectangle', 'rounded_rectangle']),
+    nestedFrame: z.boolean(),
     suggestedMaterials: z
       .array(
         z
@@ -94,4 +121,20 @@ export const SAMPLE_FOR_PRODUCT: Record<
 
 export function sampleIdForProduct(productType: ImageDesignProductType) {
   return SAMPLE_FOR_PRODUCT[productType];
+}
+
+export function artworkPlacementFromRegion(
+  region: ImageDesignRegion,
+  faceWidthMm: number,
+  faceHeightMm: number,
+) {
+  const widthMm = Math.max(1, region.width * faceWidthMm);
+  const heightMm = Math.max(1, region.height * faceHeightMm);
+  return {
+    widthMm,
+    heightMm,
+    xMm: (region.x + region.width / 2 - 0.5) * faceWidthMm,
+    yMm: (0.5 - (region.y + region.height / 2)) * faceHeightMm,
+    svgContent: `<svg xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="${widthMm.toFixed(2)}" height="${heightMm.toFixed(2)}" fill="${region.colorHex}"/></svg>`,
+  };
 }

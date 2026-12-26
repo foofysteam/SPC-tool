@@ -38,6 +38,11 @@ const proposal = {
     depthMm: 12,
     colorsHex: ['#c8ced6'],
     artworkText: null,
+    artworkRegions: [{ x: 0.1, y: 0.4, width: 0.8, height: 0.08, colorHex: '#1f2933' }],
+    signBoundsPx: { x: 20, y: 16, width: 560, height: 188 },
+    faceBoundsPx: { x: 20, y: 16, width: 560, height: 188 },
+    outline: 'rectangle',
+    nestedFrame: false,
     suggestedMaterials: [
       { role: 'plate', materialId: 'brushed_aluminum', stock: 'Aluminum sheet', thicknessMm: 3 },
     ],
@@ -80,6 +85,11 @@ describe('image design workspace', () => {
     const file = new File([new Uint8Array([1, 2, 3])], 'flat.png', { type: 'image/png' });
     await user.upload(screen.getByLabelText('Choose image'), file);
     expect(await screen.findByText(/Inferred size/)).toBeInTheDocument();
+    expect(screen.getByAltText('Uploaded design flat.png')).toHaveAttribute(
+      'src',
+      expect.stringContaining('data:image/png;base64,'),
+    );
+    expect(screen.getByText(/visible mark/)).toBeInTheDocument();
     expect(screen.getByText(/Not a measured size/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Build editable model' })).toBeDisabled();
     await user.click(screen.getByLabelText('No screws'));
@@ -90,5 +100,67 @@ describe('image design workspace', () => {
       ),
     );
     expect(screen.getByRole('button', { name: 'Build editable model' })).toBeEnabled();
+  });
+
+  it('rejects oversized files before reading bytes and clears a previous proposal on replacement failure', async () => {
+    const user = userEvent.setup();
+    propose.mockResolvedValueOnce({ proposal });
+    render(
+      <ImageDesignWorkspace
+        project={{ id: 'p1', name: 'Lobby', orgId: 'o1', createdAt: '' }}
+        onOpenCad={vi.fn()}
+        onOpenOutputs={vi.fn()}
+      />,
+    );
+    const first = new File([new Uint8Array([1, 2, 3])], 'flat.png', { type: 'image/png' });
+    await user.upload(screen.getByLabelText('Choose image'), first);
+    expect(await screen.findByText(/Inferred size/)).toBeInTheDocument();
+
+    const oversized = new File([new Uint8Array([1])], 'huge.png', { type: 'image/png' });
+    Object.defineProperty(oversized, 'size', { value: 26 * 1024 * 1024 });
+    const read = vi.spyOn(oversized, 'arrayBuffer');
+    await user.upload(screen.getByLabelText('Choose image'), oversized);
+    expect(read).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/25 MiB/);
+
+    propose.mockRejectedValueOnce(new Error('bad image'));
+    const replacement = new File([new Uint8Array([4, 5, 6])], 'next.png', { type: 'image/png' });
+    await user.upload(screen.getByLabelText('Choose image'), replacement);
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+    expect(screen.queryByText(/Inferred size/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Build editable model' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the build button disabled for schema-invalid dimensions and uses a flat-sign depth default', async () => {
+    const user = userEvent.setup();
+    propose.mockResolvedValue({
+      proposal: {
+        ...proposal,
+        inferred: { ...proposal.inferred, productType: 'dimensional_sign', depthMm: 65 },
+      },
+    });
+    render(
+      <ImageDesignWorkspace
+        project={{ id: 'p1', name: 'Lobby', orgId: 'o1', createdAt: '' }}
+        onOpenCad={vi.fn()}
+        onOpenOutputs={vi.fn()}
+      />,
+    );
+    await user.upload(
+      screen.getByLabelText('Choose image'),
+      new File([new Uint8Array([1, 2, 3])], 'framed.png', { type: 'image/png' }),
+    );
+    expect(await screen.findByLabelText('Confirmed depth (mm)')).toHaveValue(65);
+    await user.selectOptions(screen.getByLabelText('Product type'), 'flat_sign');
+    expect(screen.getByLabelText('Confirmed depth (mm)')).toHaveValue(12);
+    await user.clear(screen.getByLabelText('Confirmed width (mm)'));
+    await user.type(screen.getByLabelText('Confirmed width (mm)'), '25001');
+    await user.click(screen.getByLabelText('No screws'));
+    await user.click(
+      screen.getByLabelText(
+        /I confirm these manufacturing dimensions, materials, thickness and hardware/,
+      ),
+    );
+    expect(screen.getByRole('button', { name: 'Build editable model' })).toBeDisabled();
   });
 });

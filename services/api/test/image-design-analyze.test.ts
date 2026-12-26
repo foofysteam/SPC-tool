@@ -1,0 +1,99 @@
+import sharp from 'sharp';
+import { describe, expect, it } from 'vitest';
+import { analyzeDesignImage } from '../src/image-design-analyze';
+
+async function flatSign() {
+  const plate = await sharp({
+    create: { width: 520, height: 180, channels: 3, background: { r: 200, g: 206, b: 214 } },
+  })
+    .png()
+    .toBuffer();
+  const bar = await sharp({
+    create: { width: 360, height: 22, channels: 3, background: { r: 31, g: 41, b: 51 } },
+  })
+    .png()
+    .toBuffer();
+  return sharp({
+    create: { width: 600, height: 220, channels: 3, background: { r: 232, g: 236, b: 240 } },
+  })
+    .composite([
+      { input: plate, left: 40, top: 20 },
+      { input: bar, left: 120, top: 88 },
+    ])
+    .png()
+    .toBuffer();
+}
+
+async function dimensionalSign() {
+  const cabinet = await sharp({
+    create: { width: 460, height: 200, channels: 3, background: { r: 28, g: 31, b: 38 } },
+  })
+    .png()
+    .toBuffer();
+  const face = await sharp({
+    create: { width: 380, height: 130, channels: 3, background: { r: 244, g: 247, b: 251 } },
+  })
+    .png()
+    .toBuffer();
+  const bar = await sharp({
+    create: { width: 260, height: 18, channels: 3, background: { r: 37, g: 99, b: 168 } },
+  })
+    .png()
+    .toBuffer();
+  return sharp({
+    create: { width: 500, height: 240, channels: 3, background: { r: 18, g: 22, b: 30 } },
+  })
+    .composite([
+      { input: cabinet, left: 20, top: 20 },
+      { input: face, left: 60, top: 55 },
+      { input: bar, left: 120, top: 108 },
+    ])
+    .png()
+    .toBuffer();
+}
+
+describe('pixel image design reading', () => {
+  it('classifies a flat plate from pixels even when the filename says lightbox', async () => {
+    const result = await analyzeDesignImage(await flatSign(), 'image/png', 'halo-lightbox.png');
+    expect(result.inferred.productType).toBe('flat_sign');
+    expect(result.inferred.productTypeReason).not.toMatch(/filename/i);
+    expect(result.inferred.nestedFrame).toBe(false);
+    expect(result.inferred.artworkRegions.length).toBeGreaterThan(0);
+    expect(result.inferred.signBoundsPx.width).toBeLessThan(600);
+  });
+
+  it('classifies a framed face from pixels even when the filename says flat plate', async () => {
+    const result = await analyzeDesignImage(await dimensionalSign(), 'image/png', 'flat-plate.png');
+    expect(result.inferred.productType).toBe('dimensional_sign');
+    expect(result.inferred.nestedFrame).toBe(true);
+    expect(result.inferred.artworkRegions.length).toBeGreaterThan(0);
+    expect(result.liveAi).toBe(false);
+  });
+
+  it('clamps an extreme aspect-ratio height to the 25,000 mm build limit', async () => {
+    const image = await sharp({
+      create: { width: 8, height: 800, channels: 3, background: { r: 200, g: 206, b: 214 } },
+    })
+      .png()
+      .toBuffer();
+    const result = await analyzeDesignImage(image, 'image/png', 'tall-strip.png');
+    expect(result.inferred.heightMm).toBeLessThanOrEqual(25000);
+    expect(result.inferred.heightMm).toBeGreaterThan(0);
+  });
+
+  it('composites transparent pixels onto a neutral background before reading colour', async () => {
+    const image = await sharp({
+      create: {
+        width: 80,
+        height: 40,
+        channels: 4,
+        background: { r: 220, g: 20, b: 20, alpha: 0 },
+      },
+    })
+      .png()
+      .toBuffer();
+    const result = await analyzeDesignImage(image, 'image/png', 'transparent.png');
+    expect(result.inferred.colorsHex.join(' ')).not.toMatch(/#d[0-9a-f]14/i);
+    expect(result.inferred.colorsHex.some((hex) => hex.toLowerCase() >= '#e0e0e0')).toBe(true);
+  });
+});

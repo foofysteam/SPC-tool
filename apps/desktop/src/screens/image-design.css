@@ -23,11 +23,31 @@
 .sc-image-review figure {
   margin: 0;
 }
+.sc-image-preview {
+  position: relative;
+}
 .sc-image-review img {
+  display: block;
   width: 100%;
   height: auto;
   border: 1px solid var(--sc-border, #cdd6ca);
   background: #fff;
+}
+.sc-image-overlay {
+  position: absolute;
+  inset: 0 0 1.6rem;
+  width: 100%;
+  height: calc(100% - 1.6rem);
+  pointer-events: none;
+}
+.sc-image-overlay rect {
+  fill: none;
+  stroke: #1d5e51;
+  stroke-width: 3;
+}
+.sc-image-overlay .sc-image-artwork {
+  stroke: #b45309;
+  stroke-width: 2;
 }
 .sc-image-review figcaption,
 .sc-inferred dt {
