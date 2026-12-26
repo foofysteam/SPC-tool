@@ -22,7 +22,15 @@ export const imageDesignRegionSchema = z
     height: z.number().positive().max(1),
     colorHex: hexColor,
   })
-  .strict();
+  .strict()
+  .refine((region) => region.x + region.width <= 1, {
+    message: 'Region exceeds the face width.',
+    path: ['width'],
+  })
+  .refine((region) => region.y + region.height <= 1, {
+    message: 'Region exceeds the face height.',
+    path: ['height'],
+  });
 export type ImageDesignRegion = z.infer<typeof imageDesignRegionSchema>;
 
 export const imageDesignBoundsSchema = z
@@ -128,13 +136,17 @@ export function artworkPlacementFromRegion(
   faceWidthMm: number,
   faceHeightMm: number,
 ) {
-  const widthMm = Math.max(1, region.width * faceWidthMm);
-  const heightMm = Math.max(1, region.height * faceHeightMm);
+  const x = Math.min(Math.max(region.x, 0), 1);
+  const y = Math.min(Math.max(region.y, 0), 1);
+  const width = Math.min(region.width, 1 - x);
+  const height = Math.min(region.height, 1 - y);
+  const widthMm = Math.max(1, width * faceWidthMm);
+  const heightMm = Math.max(1, height * faceHeightMm);
   return {
     widthMm,
     heightMm,
-    xMm: (region.x + region.width / 2 - 0.5) * faceWidthMm,
-    yMm: (0.5 - (region.y + region.height / 2)) * faceHeightMm,
+    xMm: (x + width / 2 - 0.5) * faceWidthMm,
+    yMm: (0.5 - (y + height / 2)) * faceHeightMm,
     svgContent: `<svg xmlns="http://www.w3.org/2000/svg"><rect x="0" y="0" width="${widthMm.toFixed(2)}" height="${heightMm.toFixed(2)}" fill="${region.colorHex}"/></svg>`,
   };
 }

@@ -178,10 +178,14 @@ export function ImageDesignWorkspace({
     setHeightMm('');
     setDepthMm('');
     setBusy('Reading the image locally…');
+    const nextPreview = URL.createObjectURL(file);
+    setPreviewUrl((current) => {
+      if (current?.startsWith('blob:')) URL.revokeObjectURL(current);
+      return nextPreview;
+    });
     try {
       const buffer = await file.arrayBuffer();
       const dataBase64 = base64(buffer);
-      setPreviewUrl(`data:${file.type || 'image/png'};base64,${dataBase64}`);
       const { proposal: next } = await authed((token) =>
         imageDesignApi.propose(token, project.id, {
           filename: file.name,
@@ -198,7 +202,10 @@ export function ImageDesignWorkspace({
       setParts(draftsFromProposal(next, next.inferred.productType));
       setConfirmed(false);
     } catch (error) {
-      setPreviewUrl(undefined);
+      setPreviewUrl((current) => {
+        if (current?.startsWith('blob:')) URL.revokeObjectURL(current);
+        return undefined;
+      });
       setFailure(message(error, 'Couldn’t read that image. Try another PNG, JPEG or WebP file.'));
     } finally {
       setBusy(undefined);
@@ -304,29 +311,31 @@ export function ImageDesignWorkspace({
             <div className="sc-image-review-grid">
               {previewUrl && (
                 <figure className="sc-image-preview">
-                  <img src={previewUrl} alt={`Uploaded design ${proposal.filename}`} />
-                  <svg
-                    className="sc-image-overlay"
-                    viewBox={`0 0 ${proposal.widthPx} ${proposal.heightPx}`}
-                    aria-hidden="true"
-                  >
-                    <rect
-                      x={inferred.signBoundsPx.x}
-                      y={inferred.signBoundsPx.y}
-                      width={inferred.signBoundsPx.width}
-                      height={inferred.signBoundsPx.height}
-                    />
-                    {inferred.artworkRegions.map((region, index) => (
+                  <div className="sc-image-preview-frame">
+                    <img src={previewUrl} alt={`Uploaded design ${proposal.filename}`} />
+                    <svg
+                      className="sc-image-overlay"
+                      viewBox={`0 0 ${proposal.widthPx} ${proposal.heightPx}`}
+                      aria-hidden="true"
+                    >
                       <rect
-                        key={`${region.x}-${region.y}-${index}`}
-                        className="sc-image-artwork"
-                        x={inferred.faceBoundsPx.x + region.x * inferred.faceBoundsPx.width}
-                        y={inferred.faceBoundsPx.y + region.y * inferred.faceBoundsPx.height}
-                        width={region.width * inferred.faceBoundsPx.width}
-                        height={region.height * inferred.faceBoundsPx.height}
+                        x={inferred.signBoundsPx.x}
+                        y={inferred.signBoundsPx.y}
+                        width={inferred.signBoundsPx.width}
+                        height={inferred.signBoundsPx.height}
                       />
-                    ))}
-                  </svg>
+                      {inferred.artworkRegions.map((region, index) => (
+                        <rect
+                          key={`${region.x}-${region.y}-${index}`}
+                          className="sc-image-artwork"
+                          x={inferred.faceBoundsPx.x + region.x * inferred.faceBoundsPx.width}
+                          y={inferred.faceBoundsPx.y + region.y * inferred.faceBoundsPx.height}
+                          width={region.width * inferred.faceBoundsPx.width}
+                          height={region.height * inferred.faceBoundsPx.height}
+                        />
+                      ))}
+                    </svg>
+                  </div>
                   <figcaption>
                     {proposal.filename} · {proposal.widthPx} × {proposal.heightPx} px · actual
                     uploaded image

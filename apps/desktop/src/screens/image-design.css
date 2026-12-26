@@ -24,6 +24,9 @@
   margin: 0;
 }
 .sc-image-preview {
+  margin: 0;
+}
+.sc-image-preview-frame {
   position: relative;
 }
 .sc-image-review img {
@@ -35,9 +38,9 @@
 }
 .sc-image-overlay {
   position: absolute;
-  inset: 0 0 1.6rem;
+  inset: 0;
   width: 100%;
-  height: calc(100% - 1.6rem);
+  height: 100%;
   pointer-events: none;
 }
 .sc-image-overlay rect {

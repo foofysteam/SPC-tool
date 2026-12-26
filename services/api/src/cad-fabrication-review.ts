@@ -32,7 +32,15 @@ export function fabricationReview(metadata: CadMetadata, ops: CadOp[]): CadMetad
   });
   for (const part of metadata.parts) {
     const spec = specs.get(part.partId);
-    if (!spec) continue;
+    if (!spec) {
+      dfmIssues.push({
+        severity: 'info',
+        code: 'incomplete_part_spec',
+        partId: part.partId,
+        message: 'Stock and thickness not specified. Screws not specified.',
+      });
+      continue;
+    }
     const { stock, thicknessMm, screws } = spec;
     if (stock === null || screws.mode === 'unspecified') {
       dfmIssues.push({

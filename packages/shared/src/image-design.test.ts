@@ -3,6 +3,7 @@ import {
   IMAGE_DESIGN_NOTICE,
   artworkPlacementFromRegion,
   buildImageDesignSchema,
+  imageDesignRegionSchema,
   sampleIdForProduct,
 } from './image-design';
 
@@ -42,5 +43,26 @@ describe('image design contract', () => {
     expect(placed.xMm).toBe(0);
     expect(placed.yMm).toBe(40);
     expect(placed.svgContent).toContain('<rect');
+  });
+
+  it('rejects artwork regions that extend past the face', () => {
+    expect(
+      imageDesignRegionSchema.safeParse({
+        x: 0.4,
+        y: 0.2,
+        width: 0.7,
+        height: 0.1,
+        colorHex: '#1f2933',
+      }).success,
+    ).toBe(false);
+    expect(
+      imageDesignRegionSchema.safeParse({
+        x: 0.1,
+        y: 0.8,
+        width: 0.2,
+        height: 0.3,
+        colorHex: '#1f2933',
+      }).success,
+    ).toBe(false);
   });
 });

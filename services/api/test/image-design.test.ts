@@ -84,6 +84,7 @@ function lightboxMeta(ops: CadOp[] = []): CadMetadata {
 }
 
 const rebuildCalls: CadOp[][] = [];
+const rebuiltByStep = new Map<string, { sampleId: string; ops: CadOp[] }>();
 
 function applyOps(metadata: CadMetadata, ops: CadOp[]): CadMetadata {
   const next = structuredClone(metadata);
@@ -172,13 +173,16 @@ function fakeCompute(): ComputeClient {
       };
     },
     async ingestStep(_filename: string, step: Buffer) {
-      const sampleId = step.toString('utf8').includes('layered_lightbox')
-        ? 'layered_lightbox'
-        : 'channel_sign_plate';
-      const lastOps = rebuildCalls.at(-1) ?? [];
+      const rebuilt = rebuiltByStep.get(step.toString('utf8'));
+      if (!rebuilt) {
+        throw new Error('ingestStep received a STEP that was not produced by rebuildCad');
+      }
       return {
-        sourceSha256: `sha-ingested:${sampleId}`,
-        metadata: applyOps(sampleId === 'layered_lightbox' ? lightboxMeta() : plateMeta(), lastOps),
+        sourceSha256: `sha-ingested:${rebuilt.sampleId}`,
+        metadata: applyOps(
+          rebuilt.sampleId === 'layered_lightbox' ? lightboxMeta() : plateMeta(),
+          rebuilt.ops,
+        ),
         glb: Buffer.from('glTF-ingest'),
       };
     },
@@ -195,10 +199,12 @@ function fakeCompute(): ComputeClient {
       if (scale?.type === 'scale' && scale.mode === 'target_dims') {
         metadata.bbox.size = [scale.targetX ?? 1, scale.targetY ?? 1, scale.targetZ ?? 1];
       }
+      const step = Buffer.from(`${sourceStep.toString('utf8')}|OPS:${ops.length}`);
+      rebuiltByStep.set(step.toString('utf8'), { sampleId, ops });
       return {
         sourceSha256: `sha:${sampleId}`,
         metadata,
-        step: Buffer.from(`${sourceStep.toString('utf8')}|OPS:${ops.length}`),
+        step,
         glb: Buffer.from(`glTF-${ops.length}`),
       };
     },
@@ -276,6 +282,7 @@ const storage = new LocalPrivateStorageDriver(':memory:', 'tests-only', 'http://
 
 beforeAll(async () => {
   rebuildCalls.length = 0;
+  rebuiltByStep.clear();
   env = await createTestEnv({}, { computeClient: fakeCompute(), storage });
   const org = await env.api(env.adminToken, 'POST', '/v1/admin/orgs', {
     name: 'Image Org',

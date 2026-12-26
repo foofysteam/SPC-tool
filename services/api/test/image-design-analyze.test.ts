@@ -81,6 +81,69 @@ describe('pixel image design reading', () => {
     expect(result.inferred.heightMm).toBeGreaterThan(0);
   });
 
+  it('classifies a dark frame on a light background as a dimensional sign', async () => {
+    const cabinet = await sharp({
+      create: { width: 460, height: 200, channels: 3, background: { r: 28, g: 31, b: 38 } },
+    })
+      .png()
+      .toBuffer();
+    const face = await sharp({
+      create: { width: 380, height: 130, channels: 3, background: { r: 244, g: 247, b: 251 } },
+    })
+      .png()
+      .toBuffer();
+    const bar = await sharp({
+      create: { width: 260, height: 18, channels: 3, background: { r: 37, g: 99, b: 168 } },
+    })
+      .png()
+      .toBuffer();
+    const image = await sharp({
+      create: { width: 700, height: 420, channels: 3, background: { r: 236, g: 239, b: 242 } },
+    })
+      .composite([
+        { input: cabinet, left: 120, top: 110 },
+        { input: face, left: 160, top: 145 },
+        { input: bar, left: 220, top: 198 },
+      ])
+      .png()
+      .toBuffer();
+    const result = await analyzeDesignImage(image, 'image/png', 'flat-plate.png');
+    expect(result.inferred.productType).toBe('dimensional_sign');
+    expect(result.inferred.nestedFrame).toBe(true);
+    expect(result.inferred.signBoundsPx.width).toBeLessThan(700);
+    expect(result.inferred.signBoundsPx.height).toBeLessThan(420);
+    expect(result.inferred.artworkRegions.length).toBeGreaterThan(0);
+  });
+
+  it('extracts a photographed sign from a dominant plain background', async () => {
+    const plate = await sharp({
+      create: { width: 360, height: 140, channels: 3, background: { r: 200, g: 206, b: 214 } },
+    })
+      .png()
+      .toBuffer();
+    const bar = await sharp({
+      create: { width: 240, height: 18, channels: 3, background: { r: 31, g: 41, b: 51 } },
+    })
+      .png()
+      .toBuffer();
+    const image = await sharp({
+      create: { width: 800, height: 500, channels: 3, background: { r: 232, g: 236, b: 240 } },
+    })
+      .composite([
+        { input: plate, left: 220, top: 180 },
+        { input: bar, left: 280, top: 236 },
+      ])
+      .png()
+      .toBuffer();
+    const result = await analyzeDesignImage(image, 'image/png', 'shop-photo.png');
+    expect(result.inferred.productType).toBe('flat_sign');
+    expect(result.inferred.nestedFrame).toBe(false);
+    expect(result.inferred.signBoundsPx.x).toBeGreaterThan(100);
+    expect(result.inferred.signBoundsPx.width).toBeLessThan(500);
+    expect(result.inferred.signBoundsPx.height).toBeLessThan(250);
+    expect(result.inferred.artworkRegions.length).toBeGreaterThan(0);
+  });
+
   it('composites transparent pixels onto a neutral background before reading colour', async () => {
     const image = await sharp({
       create: {

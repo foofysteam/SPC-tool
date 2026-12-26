@@ -171,11 +171,13 @@ function boundsFromComponent(
 function regionFromComponent(component: Component, face: Component): ImageDesignRegion {
   const faceW = Math.max(1, face.maxX - face.minX + 1);
   const faceH = Math.max(1, face.maxY - face.minY + 1);
+  const x = Math.max(0, Math.min(1, (component.minX - face.minX) / faceW));
+  const y = Math.max(0, Math.min(1, (component.minY - face.minY) / faceH));
   return {
-    x: Math.max(0, (component.minX - face.minX) / faceW),
-    y: Math.max(0, (component.minY - face.minY) / faceH),
-    width: Math.min(1, (component.maxX - component.minX + 1) / faceW),
-    height: Math.min(1, (component.maxY - component.minY + 1) / faceH),
+    x,
+    y,
+    width: Math.max(0.0001, Math.min(1 - x, (component.maxX - component.minX + 1) / faceW)),
+    height: Math.max(0.0001, Math.min(1 - y, (component.maxY - component.minY + 1) / faceH)),
     colorHex: hex(component.color),
   };
 }
@@ -215,6 +217,36 @@ function componentBox(component: Component) {
   };
 }
 
+function insetBox(part: Component, frac: number) {
+  const width = part.maxX - part.minX + 1;
+  const height = part.maxY - part.minY + 1;
+  const dx = Math.max(1, Math.round(width * frac));
+  const dy = Math.max(1, Math.round(height * frac));
+  return {
+    minX: Math.min(part.maxX, part.minX + dx),
+    minY: Math.min(part.maxY, part.minY + dy),
+    maxX: Math.max(part.minX, part.maxX - dx),
+    maxY: Math.max(part.minY, part.maxY - dy),
+  };
+}
+
+function medianInRect(
+  pixels: Rgb[],
+  width: number,
+  minX: number,
+  minY: number,
+  maxX: number,
+  maxY: number,
+) {
+  const sampled: Rgb[] = [];
+  for (let y = minY; y <= maxY; y++) {
+    for (let x = minX; x <= maxX; x++) {
+      sampled.push(pixelAt(pixels, width, x, y));
+    }
+  }
+  return medianColor(sampled);
+}
+
 export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filename: string) {
   const inspected = await inspectRaster(bytes, mimeType);
   const scale = WORK_LONG_SIDE / Math.max(inspected.widthPx, inspected.heightPx);
@@ -240,11 +272,16 @@ export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filen
   ];
   const background = medianColor(corners);
   const bgLum = luminance(background);
+  const area = info.width * info.height;
+  const contrastingMask = pixels.map((pixel) => dist(pixel, background) >= 28);
+  const contrasting = components(contrastingMask, pixels, info.width, info.height).filter(
+    (part) => part.count > area * 0.08,
+  );
   const lightFaceMask = pixels.map(
     (pixel) => luminance(pixel) >= bgLum + 48 && dist(pixel, background) >= 36,
   );
   const lightFaces = components(lightFaceMask, pixels, info.width, info.height).filter(
-    (part) => part.count > info.width * info.height * 0.08,
+    (part) => part.count > area * 0.08,
   );
   const lightFace = lightFaces[0];
   let nestedFrame = false;
@@ -255,13 +292,47 @@ export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filen
     minY: 0,
     maxX: info.width - 1,
     maxY: info.height - 1,
-    count: info.width * info.height,
+    count: area,
     color: mean(pixels),
   };
   let face = sign;
   let signMask = pixels.map(() => true);
 
-  if (lightFace) {
+  // A dark frame on a light canvas is a ring: the interior differs from the frame colour
+  // even when the face is not brighter than the background.
+  for (const candidate of contrasting) {
+    const inner = insetBox(candidate, 0.22);
+    if (inner.maxX - inner.minX < 2 || inner.maxY - inner.minY < 2) continue;
+    const sampledInner = medianInRect(
+      pixels,
+      info.width,
+      inner.minX,
+      inner.minY,
+      inner.maxX,
+      inner.maxY,
+    );
+    if (dist(sampledInner, candidate.color) < 42) continue;
+    nestedFrame = true;
+    sign = componentBox(candidate);
+    face = {
+      minX: inner.minX,
+      minY: inner.minY,
+      maxX: inner.maxX,
+      maxY: inner.maxY,
+      count: (inner.maxX - inner.minX + 1) * (inner.maxY - inner.minY + 1),
+      color: sampledInner,
+    };
+    ringMean = candidate.color;
+    innerMean = sampledInner;
+    signMask = pixels.map((_, index) => {
+      const x = index % info.width;
+      const y = Math.floor(index / info.width);
+      return x >= sign.minX && x <= sign.maxX && y >= sign.minY && y <= sign.maxY;
+    });
+    break;
+  }
+
+  if (!nestedFrame && lightFace) {
     const padX = Math.max(3, Math.round((lightFace.maxX - lightFace.minX) * 0.08));
     const padY = Math.max(3, Math.round((lightFace.maxY - lightFace.minY) * 0.08));
     const ring: Rgb[] = [];
@@ -303,25 +374,21 @@ export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filen
   }
 
   if (!nestedFrame) {
-    const fillsFrame =
-      pixels.filter((pixel) => dist(pixel, background) < 22).length / pixels.length > 0.45;
-    if (fillsFrame) {
+    signMask = pixels.map((pixel) => dist(pixel, background) >= 22);
+    const signParts = components(signMask, pixels, info.width, info.height);
+    const foreground = signParts[0];
+    if (foreground && foreground.count > area * 0.08 && foreground.count < area * 0.92) {
+      sign = componentBox(foreground);
+    } else {
       sign = {
         minX: 0,
         minY: 0,
         maxX: info.width - 1,
         maxY: info.height - 1,
-        count: info.width * info.height,
+        count: area,
         color: background,
       };
       signMask = pixels.map(() => true);
-    } else {
-      signMask = pixels.map((pixel) => dist(pixel, background) >= 22);
-      const signParts = components(signMask, pixels, info.width, info.height);
-      sign =
-        signParts[0] && signParts[0].count > info.width * info.height * 0.08
-          ? componentBox(signParts[0])
-          : sign;
     }
     face = sign;
     innerMean = medianColor(
@@ -336,7 +403,7 @@ export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filen
 
   const productType: ImageDesignProductType = nestedFrame ? 'dimensional_sign' : 'flat_sign';
   const productTypeReason = nestedFrame
-    ? 'The pixels show a contrasting outer frame around a lighter inner face. Confirm whether this is a dimensional sign.'
+    ? 'The pixels show a contrasting outer frame around an inner face. Confirm whether this is a dimensional sign.'
     : 'The pixels show one continuous sign face without a distinct cabinet frame. Confirm whether this is a flat sign.';
 
   const faceMean = nestedFrame

@@ -250,6 +250,9 @@ async function createSample(): Promise<{ base: string; session: CadSessionDto }>
   });
   expect(response.status).toBe(201);
   const session: CadSessionDto = response.json.session;
+  expect(session.metadata.dfmIssues).toContainEqual(
+    expect.objectContaining({ code: 'incomplete_part_spec', partId: 'part_0' }),
+  );
   return { base: `${sessions}/${session.id}`, session };
 }
 

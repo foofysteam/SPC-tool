@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ImageDesignWorkspace } from './ImageDesignWorkspace';
@@ -85,10 +85,8 @@ describe('image design workspace', () => {
     const file = new File([new Uint8Array([1, 2, 3])], 'flat.png', { type: 'image/png' });
     await user.upload(screen.getByLabelText('Choose image'), file);
     expect(await screen.findByText(/Inferred size/)).toBeInTheDocument();
-    expect(screen.getByAltText('Uploaded design flat.png')).toHaveAttribute(
-      'src',
-      expect.stringContaining('data:image/png;base64,'),
-    );
+    expect(screen.getByAltText('Uploaded design flat.png')).toHaveAttribute('src', 'blob:preview');
+    expect(document.querySelector('.sc-image-preview-frame .sc-image-overlay')).toBeTruthy();
     expect(screen.getByText(/visible mark/)).toBeInTheDocument();
     expect(screen.getByText(/Not a measured size/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Build editable model' })).toBeDisabled();
@@ -162,5 +160,27 @@ describe('image design workspace', () => {
       ),
     );
     expect(screen.getByRole('button', { name: 'Build editable model' })).toBeDisabled();
+  });
+
+  it('previews an empty-MIME JPEG from the file bytes instead of labelling it PNG', async () => {
+    propose.mockResolvedValue({
+      proposal: { ...proposal, filename: 'shop.jpg', mimeType: 'image/jpeg' },
+    });
+    render(
+      <ImageDesignWorkspace
+        project={{ id: 'p1', name: 'Lobby', orgId: 'o1', createdAt: '' }}
+        onOpenCad={vi.fn()}
+        onOpenOutputs={vi.fn()}
+      />,
+    );
+    const file = new File([new Uint8Array([0xff, 0xd8, 0xff])], 'shop.jpg', { type: '' });
+    fireEvent.drop(screen.getByText(/PNG, JPEG or WebP/).closest('.sc-file-picker')!, {
+      dataTransfer: { types: ['Files'], files: [file] },
+    });
+    expect(await screen.findByAltText('Uploaded design shop.jpg')).toHaveAttribute(
+      'src',
+      'blob:preview',
+    );
+    expect(URL.createObjectURL).toHaveBeenCalledWith(file);
   });
 });
