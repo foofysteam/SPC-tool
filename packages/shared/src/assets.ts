@@ -4,6 +4,7 @@ import {
   type ConceptDimensionSource,
   type ScaleCalibrationResult,
 } from './calibration';
+import type { InferredImageDesign } from './image-design';
 import type { DfmCheckInput, DfmReport } from './dfm';
 import { screwSpecSchema, stockThicknessSchema } from './fabrication';
 import { SHOP_PROCESSES, type ShopProcessId } from './kb';
@@ -85,6 +86,11 @@ export interface AssetMetadata {
   sourceAssetId?: string;
   conceptId?: string;
   notes?: string;
+  imageDesign?: {
+    analyzer: 'deterministic-local';
+    liveAi: false;
+    inferred: InferredImageDesign;
+  };
 }
 
 export interface AssetDto {

@@ -7,15 +7,27 @@ import './project-studio.css';
 const ConceptWorkspace = lazy(() =>
   import('./ConceptWorkspace').then(({ ConceptWorkspace }) => ({ default: ConceptWorkspace })),
 );
+const ImageDesignWorkspace = lazy(() =>
+  import('./ImageDesignWorkspace').then(({ ImageDesignWorkspace }) => ({
+    default: ImageDesignWorkspace,
+  })),
+);
 const CadStudio = lazy(() =>
   import('./CadStudio').then(({ CadStudio }) => ({ default: CadStudio })),
 );
 
-type View = 'concepts' | 'cad' | 'outputs';
+type View = 'image' | 'concepts' | 'cad' | 'outputs';
 type ProjectState =
   { kind: 'loading' } | { kind: 'unavailable' } | { kind: 'ready'; projects: ProjectDto[] };
 
 const VIEWS: Array<{ id: View; label: string; caption: string; description: string }> = [
+  {
+    id: 'image',
+    label: 'From image',
+    caption: 'Image to fabrication',
+    description:
+      'Drop a sign image, review the proposal, confirm manufacturing data, then edit and export.',
+  },
   {
     id: 'concepts',
     label: 'Concepts',
@@ -46,6 +58,7 @@ export function ProjectStudio() {
   const [search, setSearch] = useState('');
   const [view, setView] = useState<View>('concepts');
   const [visitedCad, setVisitedCad] = useState(false);
+  const [preferredSessionId, setPreferredSessionId] = useState<string>();
   const [signingOut, setSigningOut] = useState(false);
   const mainHeading = useRef<HTMLHeadingElement>(null);
   const viewHeading = useRef<HTMLHeadingElement>(null);
@@ -71,7 +84,7 @@ export function ProjectStudio() {
   const projects = projectState.kind === 'ready' ? projectState.projects : [];
   const project = projects.find(({ id }) => id === selectedId);
   const accessibleViews = VIEWS.filter(
-    ({ id }) => id === 'concepts' || hasPermission(user.role, 'cad:read'),
+    ({ id }) => id === 'concepts' || id === 'image' || hasPermission(user.role, 'cad:read'),
   );
   const currentView = accessibleViews.find(({ id }) => id === view) ?? VIEWS[0]!;
   const visible = projects.filter(({ name }) =>
@@ -92,13 +105,14 @@ export function ProjectStudio() {
     moved.current = false;
     focusView.current = focusHeading;
     setView(next);
-    if (next !== 'concepts') setVisitedCad(true);
+    if (next === 'cad' || next === 'outputs') setVisitedCad(true);
   }
 
   function chooseProject(id?: string) {
     moved.current = true;
     setView('concepts');
     setVisitedCad(false);
+    setPreferredSessionId(undefined);
     setSelectedId(id);
     if (!id) {
       setProjectState({ kind: 'loading' });
@@ -194,12 +208,27 @@ export function ProjectStudio() {
                 <div hidden={currentView.id !== 'concepts'}>
                   <ConceptWorkspace key={project.id} projectId={project.id} project={project} />
                 </div>
+                <div hidden={currentView.id !== 'image'}>
+                  <ImageDesignWorkspace
+                    key={project.id}
+                    project={project}
+                    onOpenCad={(sessionId) => {
+                      setPreferredSessionId(sessionId);
+                      openView('cad', true);
+                    }}
+                    onOpenOutputs={(sessionId) => {
+                      setPreferredSessionId(sessionId);
+                      openView('outputs', true);
+                    }}
+                  />
+                </div>
                 {visitedCad && (
-                  <div hidden={currentView.id === 'concepts'}>
+                  <div hidden={currentView.id === 'concepts' || currentView.id === 'image'}>
                     <CadStudio
                       key={project.id}
                       project={project}
                       view={currentView.id === 'outputs' ? 'outputs' : 'cad'}
+                      preferredSessionId={preferredSessionId}
                       onOpenCad={() => openView('cad', true)}
                       onOpenOutputs={() => openView('outputs', true)}
                     />

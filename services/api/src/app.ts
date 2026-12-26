@@ -14,6 +14,7 @@ import { registerAssetRoutes } from './routes/assets';
 import { registerAuthRoutes } from './routes/auth';
 import { registerCadRoutes } from './routes/cad';
 import { registerConceptRoutes } from './routes/concepts';
+import { registerImageDesignRoutes } from './routes/image-design';
 import { registerKbRoutes } from './routes/kb';
 import { registerProjectRoutes } from './routes/projects';
 import {
@@ -147,6 +148,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       registerKbRoutes(v1, ctx);
       registerAssetRoutes(v1, ctx);
       registerConceptRoutes(v1, ctx);
+      registerImageDesignRoutes(v1, ctx);
       await v1.register(async (cad) => {
         cad.addHook('onRoute', (route) => {
           // Keep the CAD limits for STEP uploads and SVG-bearing operation batches.

@@ -63,11 +63,13 @@ function base64(buffer: ArrayBuffer) {
 export function CadStudio({
   project,
   view,
+  preferredSessionId,
   onOpenCad,
   onOpenOutputs,
 }: {
   project: ProjectDto;
   view: 'cad' | 'outputs';
+  preferredSessionId?: string;
   onOpenCad: () => void;
   onOpenOutputs: () => void;
 }) {
@@ -116,7 +118,11 @@ export function CadStudio({
     let mounted = true;
     authed((token) => cadApi.listSessions(token, project.id)).then(
       ({ sessions: items }) => {
-        if (mounted) setSessions({ value: items, loading: false });
+        if (!mounted) return;
+        setSessions({ value: items, loading: false });
+        if (preferredSessionId && items.some((session) => session.id === preferredSessionId)) {
+          setSelectedId(preferredSessionId);
+        }
       },
       (e: unknown) => {
         if (mounted) setSessions({ issue: message(e, 'Models couldn’t load.'), loading: false });
@@ -125,7 +131,7 @@ export function CadStudio({
     return () => {
       mounted = false;
     };
-  }, [authed, project.id, attempt]);
+  }, [authed, project.id, attempt, preferredSessionId]);
 
   useEffect(() => {
     if (!canWrite) return;
