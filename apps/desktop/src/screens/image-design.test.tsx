@@ -1,15 +1,16 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ImageDesignWorkspace } from './ImageDesignWorkspace';
 
 const propose = vi.hoisted(() => vi.fn());
 const build = vi.hoisted(() => vi.fn());
+const scratch = vi.hoisted(() => vi.fn());
 const getMaterials = vi.hoisted(() => vi.fn());
 
 vi.mock('../lib/api', () => ({
   ApiRequestError: class ApiRequestError extends Error {},
-  imageDesignApi: { propose, build },
+  imageDesignApi: { propose, build, scratch },
   cadApi: { getMaterials },
 }));
 vi.mock('../state/auth', () => {
@@ -54,6 +55,7 @@ describe('image design workspace', () => {
   beforeEach(() => {
     propose.mockReset();
     build.mockReset();
+    scratch.mockReset();
     getMaterials.mockResolvedValue({
       materials: [
         {
@@ -90,14 +92,74 @@ describe('image design workspace', () => {
     expect(screen.getByText(/visible mark/)).toBeInTheDocument();
     expect(screen.getByText(/Not a measured size/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Build editable model' })).toBeDisabled();
-    await user.click(screen.getByLabelText('No screws'));
+    const confirm = screen
+      .getByRole('heading', { name: 'Confirm manufacturing data' })
+      .closest('section')!;
+    await user.click(within(confirm).getByLabelText('No screws'));
     expect(screen.getByRole('button', { name: 'Build editable model' })).toBeDisabled();
     await user.click(
-      screen.getByLabelText(
+      within(confirm).getByLabelText(
         /I confirm these manufacturing dimensions, materials, thickness and hardware/,
       ),
     );
     expect(screen.getByRole('button', { name: 'Build editable model' })).toBeEnabled();
+  });
+
+  it('builds a from-scratch plate only after manufacturing confirmation', async () => {
+    const user = userEvent.setup();
+    scratch.mockResolvedValue({
+      session: {
+        id: 'sess-scratch',
+        name: 'Desk coaster blank',
+        metadata: { bbox: { size: [320, 6, 240] } },
+      },
+    });
+    render(
+      <ImageDesignWorkspace
+        project={{ id: 'p1', name: 'Lobby', orgId: 'o1', createdAt: '' }}
+        onOpenCad={vi.fn()}
+        onOpenOutputs={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByRole('heading', { name: 'Start a design from scratch' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Build from scratch' })).toBeDisabled();
+    const scratchCard = screen
+      .getByRole('heading', { name: 'Start a design from scratch' })
+      .closest('section')!;
+    await user.clear(within(scratchCard).getByLabelText('Scratch width (mm)'));
+    await user.type(within(scratchCard).getByLabelText('Scratch width (mm)'), '320');
+    await user.clear(within(scratchCard).getByLabelText('Scratch height (mm)'));
+    await user.type(within(scratchCard).getByLabelText('Scratch height (mm)'), '240');
+    await user.clear(within(scratchCard).getByLabelText('Scratch depth (mm)'));
+    await user.type(within(scratchCard).getByLabelText('Scratch depth (mm)'), '6');
+    await user.type(within(scratchCard).getByLabelText('Design name'), 'Desk coaster blank');
+    await user.click(within(scratchCard).getByLabelText('No screws'));
+    await user.click(
+      within(scratchCard).getByLabelText(
+        /I confirm these from-scratch dimensions, materials, thickness and hardware/,
+      ),
+    );
+    expect(screen.getByRole('button', { name: 'Build from scratch' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Build from scratch' }));
+    await waitFor(() =>
+      expect(scratch).toHaveBeenCalledWith(
+        'token',
+        'p1',
+        expect.objectContaining({
+          startingSolid: 'blank_plate',
+          name: 'Desk coaster blank',
+          widthMm: 320,
+          heightMm: 240,
+          depthMm: 6,
+          manufacturingConfirmed: true,
+        }),
+      ),
+    );
+    expect(
+      await screen.findByText(/Desk coaster blank uses the confirmed envelope/),
+    ).toBeInTheDocument();
   });
 
   it('rejects oversized files before reading bytes and clears a previous proposal on replacement failure', async () => {
@@ -153,9 +215,12 @@ describe('image design workspace', () => {
     expect(screen.getByLabelText('Confirmed depth (mm)')).toHaveValue(12);
     await user.clear(screen.getByLabelText('Confirmed width (mm)'));
     await user.type(screen.getByLabelText('Confirmed width (mm)'), '25001');
-    await user.click(screen.getByLabelText('No screws'));
+    const confirm = screen
+      .getByRole('heading', { name: 'Confirm manufacturing data' })
+      .closest('section')!;
+    await user.click(within(confirm).getByLabelText('No screws'));
     await user.click(
-      screen.getByLabelText(
+      within(confirm).getByLabelText(
         /I confirm these manufacturing dimensions, materials, thickness and hardware/,
       ),
     );

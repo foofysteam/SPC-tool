@@ -5,12 +5,18 @@ import {
   IMAGE_DESIGN_NOTICE,
   artworkPlacementFromRegion,
   buildImageDesignSchema,
+  createScratchDesignSchema,
+  isSignProduct,
+  productTypeLabel,
   proposeImageDesignSchema,
   sampleIdForProduct,
   type CadMetadata,
   type CadOp,
   type CadSessionDto,
+  type ConfirmImageDesignPart,
+  type ImageDesignProductType,
   type ImageDesignProposalDto,
+  type ScratchStartingSolid,
 } from '@spc/shared';
 import { canAccessProject } from '../access';
 import type { AppContext } from '../app';
@@ -64,6 +70,19 @@ function frontFace(metadata: CadMetadata) {
   })[0];
 }
 
+function sourceFilenameFor(productType: ImageDesignProductType) {
+  switch (productType) {
+    case 'flat_sign':
+      return 'flat-sign-from-image.step';
+    case 'dimensional_sign':
+      return 'dimensional-sign-from-image.step';
+    case 'flat_object':
+      return 'flat-object-from-image.step';
+    case 'dimensional_object':
+      return 'dimensional-object-from-image.step';
+  }
+}
+
 export function registerImageDesignRoutes(app: FastifyInstance, ctx: AppContext) {
   async function requireProject(
     projectId: string,
@@ -88,6 +107,194 @@ export function registerImageDesignRoutes(app: FastifyInstance, ctx: AppContext)
       await Promise.allSettled(artifacts.map(([key]) => ctx.storage.deleteObject(key)));
       throw error;
     }
+  }
+
+  async function confirmParts(parts: ConfirmImageDesignPart[], expectedCount: number) {
+    const materials = await ctx.compute.getMaterials();
+    const materialIds = new Set(materials.map((material) => material.id));
+    if (parts.length !== expectedCount) {
+      throw badRequest('Confirm materials, thickness and hardware for every CAD part.');
+    }
+    for (const part of parts) {
+      if (!materialIds.has(part.materialId)) {
+        throw badRequest('Choose a material from the studio catalog.');
+      }
+      if (part.spec.stock === null || part.spec.thicknessMm === null) {
+        throw badRequest('Confirm stock and thickness for every part.');
+      }
+      if (part.spec.screws.mode === 'unspecified') {
+        throw badRequest(
+          'Confirm hardware for every part, including an explicit no-screws choice.',
+        );
+      }
+    }
+  }
+
+  async function buildStartingSession(input: {
+    project: typeof projects.$inferSelect;
+    userId: string;
+    sampleId: string;
+    name: string;
+    sourceFilename: string;
+    widthMm: number;
+    heightMm: number;
+    depthMm: number;
+    parts: ConfirmImageDesignPart[];
+    artworkRegions?: ImageDesignProposalDto['inferred']['artworkRegions'];
+    artworkText?: string;
+    auditAction: string;
+    auditMetadata: Record<string, unknown>;
+  }) {
+    const sample = await ctx.compute.generateSample(input.sampleId);
+    await confirmParts(input.parts, sample.metadata.parts.length);
+
+    const sessionId = randomUUID();
+    const sourceStepKey = `cad/${input.project.id}/${sessionId}/source.step`;
+
+    const geometryOps: WorkerOp[] = [
+      {
+        id: `scale_${randomUUID().slice(0, 8)}`,
+        type: 'scale',
+        mode: 'target_dims',
+        targetX: input.widthMm,
+        targetY: input.depthMm,
+        targetZ: input.heightMm,
+      },
+      ...sample.metadata.parts.map((part, index) => ({
+        id: `mat_${randomUUID().slice(0, 8)}`,
+        type: 'material_swap' as const,
+        partId: part.partId,
+        materialId: input.parts[index]!.materialId,
+      })),
+    ];
+
+    const rebuilt = await ctx.compute.rebuildCad(sample.step, geometryOps);
+    if (rebuilt.sourceSha256 !== sample.sourceSha256) {
+      throw new AppError(502, 'compute_invalid_response', 'CAD replay did not match the source.');
+    }
+
+    let metadata = rebuilt.metadata;
+    const artworkOps: WorkerOp[] = [];
+    const target = frontFace(metadata);
+    const inferredRegions = input.artworkRegions ?? [];
+    if (target && inferredRegions.length > 0) {
+      const faceWidth = Math.max(1, target.face.bounds2d.uMax - target.face.bounds2d.uMin);
+      const faceHeight = Math.max(1, target.face.bounds2d.vMax - target.face.bounds2d.vMin);
+      for (const region of inferredRegions) {
+        const placed = artworkPlacementFromRegion(region, faceWidth, faceHeight);
+        artworkOps.push({
+          id: `art_${randomUUID().slice(0, 8)}`,
+          type: 'artwork',
+          partId: target.part.partId,
+          faceId: target.face.faceId,
+          source: 'svg',
+          mode: 'emboss',
+          svgContent: placed.svgContent,
+          widthMm: placed.widthMm,
+          fontSizeMm: 40,
+          xMm: placed.xMm,
+          yMm: placed.yMm,
+          depthMm: 1.2,
+        });
+      }
+    }
+    if (input.artworkText && target) {
+      artworkOps.push({
+        id: `art_${randomUUID().slice(0, 8)}`,
+        type: 'artwork',
+        partId: target.part.partId,
+        faceId: target.face.faceId,
+        source: 'text',
+        mode: 'emboss',
+        text: input.artworkText,
+        fontSizeMm: Math.max(12, Math.min(80, input.heightMm * 0.18)),
+        xMm: 0,
+        yMm: 0,
+        depthMm: 1,
+      });
+    }
+
+    let step = rebuilt.step;
+    let glb = rebuilt.glb;
+    if (artworkOps.length > 0) {
+      const withArt = await ctx.compute.rebuildCad(sample.step, [...geometryOps, ...artworkOps]);
+      if (withArt.sourceSha256 !== sample.sourceSha256) {
+        throw new AppError(502, 'compute_invalid_response', 'CAD replay did not match the source.');
+      }
+      metadata = withArt.metadata;
+      step = withArt.step;
+      glb = withArt.glb;
+    }
+
+    // Bake the starting model into the source STEP. SVG artwork cannot stay in
+    // the replay stack because later CAD edits reject unverified SVG operations.
+    const ingested = await ctx.compute.ingestStep(input.sourceFilename, step);
+    metadata = ingested.metadata;
+    glb = ingested.glb;
+
+    const ops: CadOp[] = metadata.parts.flatMap((part, index) => {
+      const spec = input.parts[index]?.spec;
+      if (!spec) return [];
+      return [
+        {
+          id: `spec_${randomUUID().slice(0, 8)}`,
+          type: 'part_spec' as const,
+          partId: part.partId,
+          spec,
+        },
+      ];
+    });
+
+    const keys = {
+      currentStepKey: `cad/${input.project.id}/${sessionId}/revisions/${randomUUID()}/model.step`,
+      currentGlbKey: `cad/${input.project.id}/${sessionId}/revisions/${randomUUID()}/model.glb`,
+    };
+    await writeArtifacts([
+      [sourceStepKey, step],
+      [keys.currentStepKey, step],
+      [keys.currentGlbKey, glb],
+    ]);
+
+    let created: typeof cadSessions.$inferSelect | undefined;
+    try {
+      [created] = await ctx.db
+        .insert(cadSessions)
+        .values({
+          id: sessionId,
+          projectId: input.project.id,
+          name: input.name,
+          sourceFilename: input.sourceFilename,
+          sourceSha256: ingested.sourceSha256,
+          sourceStepKey,
+          ...keys,
+          ops,
+          metadata: { ...metadata, appliedOpsCount: ops.length },
+          createdBy: input.userId,
+        })
+        .returning();
+      if (!created) throw new Error('Failed to insert CAD session');
+    } catch (error) {
+      await Promise.allSettled(
+        [sourceStepKey, keys.currentStepKey, keys.currentGlbKey].map((key) =>
+          ctx.storage.deleteObject(key),
+        ),
+      );
+      throw error;
+    }
+
+    await audit(ctx.db, {
+      actorId: input.userId,
+      action: input.auditAction,
+      targetType: 'cad_session',
+      targetId: created.id,
+      metadata: {
+        projectId: input.project.id,
+        manufacturingConfirmed: true,
+        ...input.auditMetadata,
+      },
+    });
+
+    return created;
   }
 
   app.post<{ Params: { id: string } }>(
@@ -176,185 +383,62 @@ export function registerImageDesignRoutes(app: FastifyInstance, ctx: AppContext)
         throw notFound('Design image not found');
       }
 
-      const materials = await ctx.compute.getMaterials();
-      const materialIds = new Set(materials.map((material) => material.id));
-      for (const part of input.parts) {
-        if (!materialIds.has(part.materialId)) {
-          throw badRequest('Choose a material from the studio catalog.');
-        }
-        if (part.spec.stock === null || part.spec.thicknessMm === null) {
-          throw badRequest('Confirm stock and thickness for every part.');
-        }
-        if (part.spec.screws.mode === 'unspecified') {
-          throw badRequest(
-            'Confirm hardware for every part, including an explicit no-screws choice.',
-          );
-        }
-      }
-
-      const sampleId = sampleIdForProduct(input.productType);
-      const sample = await ctx.compute.generateSample(sampleId);
-      if (input.parts.length !== sample.metadata.parts.length) {
-        throw badRequest('Confirm materials, thickness and hardware for every CAD part.');
-      }
-
-      const sessionId = randomUUID();
-      const sourceStepKey = `cad/${project.id}/${sessionId}/source.step`;
-
-      const geometryOps: WorkerOp[] = [
-        {
-          id: `scale_${randomUUID().slice(0, 8)}`,
-          type: 'scale',
-          mode: 'target_dims',
-          targetX: input.widthMm,
-          targetY: input.depthMm,
-          targetZ: input.heightMm,
-        },
-        ...sample.metadata.parts.map((part, index) => ({
-          id: `mat_${randomUUID().slice(0, 8)}`,
-          type: 'material_swap' as const,
-          partId: part.partId,
-          materialId: input.parts[index]!.materialId,
-        })),
-      ];
-
-      const rebuilt = await ctx.compute.rebuildCad(sample.step, geometryOps);
-      if (rebuilt.sourceSha256 !== sample.sourceSha256) {
-        throw new AppError(502, 'compute_invalid_response', 'CAD replay did not match the source.');
-      }
-
-      let metadata = rebuilt.metadata;
-      const artworkOps: WorkerOp[] = [];
-      const target = frontFace(metadata);
-      const inferredRegions = asset.metadata.imageDesign.inferred.artworkRegions ?? [];
-      if (target && inferredRegions.length > 0) {
-        const faceWidth = Math.max(1, target.face.bounds2d.uMax - target.face.bounds2d.uMin);
-        const faceHeight = Math.max(1, target.face.bounds2d.vMax - target.face.bounds2d.vMin);
-        for (const region of inferredRegions) {
-          const placed = artworkPlacementFromRegion(region, faceWidth, faceHeight);
-          artworkOps.push({
-            id: `art_${randomUUID().slice(0, 8)}`,
-            type: 'artwork',
-            partId: target.part.partId,
-            faceId: target.face.faceId,
-            source: 'svg',
-            mode: 'emboss',
-            svgContent: placed.svgContent,
-            widthMm: placed.widthMm,
-            fontSizeMm: 40,
-            xMm: placed.xMm,
-            yMm: placed.yMm,
-            depthMm: 1.2,
-          });
-        }
-      }
-      if (input.artworkText && target) {
-        artworkOps.push({
-          id: `art_${randomUUID().slice(0, 8)}`,
-          type: 'artwork',
-          partId: target.part.partId,
-          faceId: target.face.faceId,
-          source: 'text',
-          mode: 'emboss',
-          text: input.artworkText,
-          fontSizeMm: Math.max(12, Math.min(80, input.heightMm * 0.18)),
-          xMm: 0,
-          yMm: 0,
-          depthMm: 1,
-        });
-      }
-
-      let step = rebuilt.step;
-      let glb = rebuilt.glb;
-      if (artworkOps.length > 0) {
-        const withArt = await ctx.compute.rebuildCad(sample.step, [...geometryOps, ...artworkOps]);
-        if (withArt.sourceSha256 !== sample.sourceSha256) {
-          throw new AppError(
-            502,
-            'compute_invalid_response',
-            'CAD replay did not match the source.',
-          );
-        }
-        metadata = withArt.metadata;
-        step = withArt.step;
-        glb = withArt.glb;
-      }
-
-      // Bake the image-derived model into the source STEP. SVG artwork cannot stay in
-      // the replay stack because later CAD edits reject unverified SVG operations.
-      const ingested = await ctx.compute.ingestStep(
-        `${input.productType === 'flat_sign' ? 'flat-sign' : 'dimensional-sign'}-from-image.step`,
-        step,
-      );
-      metadata = ingested.metadata;
-      glb = ingested.glb;
-
-      const ops: CadOp[] = metadata.parts.flatMap((part, index) => {
-        const spec = input.parts[index]?.spec;
-        if (!spec) return [];
-        return [
-          {
-            id: `spec_${randomUUID().slice(0, 8)}`,
-            type: 'part_spec' as const,
-            partId: part.partId,
-            spec,
-          },
-        ];
-      });
-
-      const keys = {
-        currentStepKey: `cad/${project.id}/${sessionId}/revisions/${randomUUID()}/model.step`,
-        currentGlbKey: `cad/${project.id}/${sessionId}/revisions/${randomUUID()}/model.glb`,
-      };
-      await writeArtifacts([
-        [sourceStepKey, step],
-        [keys.currentStepKey, step],
-        [keys.currentGlbKey, glb],
-      ]);
-
-      let created: typeof cadSessions.$inferSelect | undefined;
-      try {
-        [created] = await ctx.db
-          .insert(cadSessions)
-          .values({
-            id: sessionId,
-            projectId: project.id,
-            name: `${input.productType === 'flat_sign' ? 'Flat sign' : 'Dimensional sign'} from ${asset.filename}`,
-            sourceFilename: `${input.productType}-from-image.step`,
-            sourceSha256: ingested.sourceSha256,
-            sourceStepKey,
-            ...keys,
-            ops,
-            metadata: { ...metadata, appliedOpsCount: ops.length },
-            createdBy: req.auth!.user.id,
-          })
-          .returning();
-        if (!created) throw new Error('Failed to insert CAD session');
-      } catch (error) {
-        await Promise.allSettled(
-          [sourceStepKey, keys.currentStepKey, keys.currentGlbKey].map((key) =>
-            ctx.storage.deleteObject(key),
-          ),
-        );
-        throw error;
-      }
-
-      await audit(ctx.db, {
-        actorId: req.auth!.user.id,
-        action: 'image_design.build',
-        targetType: 'cad_session',
-        targetId: created.id,
-        metadata: {
-          projectId: project.id,
+      const created = await buildStartingSession({
+        project,
+        userId: req.auth!.user.id,
+        sampleId: sampleIdForProduct(input.productType),
+        name: `${productTypeLabel(input.productType)} from ${asset.filename}`,
+        sourceFilename: sourceFilenameFor(input.productType),
+        widthMm: input.widthMm,
+        heightMm: input.heightMm,
+        depthMm: input.depthMm,
+        parts: input.parts,
+        artworkRegions: asset.metadata.imageDesign.inferred.artworkRegions ?? [],
+        artworkText: input.artworkText,
+        auditAction: 'image_design.build',
+        auditMetadata: {
           assetId: asset.id,
           productType: input.productType,
-          manufacturingConfirmed: true,
+          signFlow: isSignProduct(input.productType),
         },
       });
 
       return reply.status(201).send({
         session: toCadSessionDto(created),
         notice: IMAGE_DESIGN_NOTICE,
+      });
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/projects/:id/designs/scratch',
+    { preHandler: ctx.requirePermission('cad:write') },
+    async (req, reply) => {
+      const project = await requireProject(req.params.id, req.auth!.user);
+      const input = ctx.parse(createScratchDesignSchema, req.body);
+      const startingSolid: ScratchStartingSolid = input.startingSolid;
+      const created = await buildStartingSession({
+        project,
+        userId: req.auth!.user.id,
+        sampleId: startingSolid,
+        name:
+          input.name ??
+          (startingSolid === 'blank_box'
+            ? 'From scratch · blank box'
+            : 'From scratch · blank plate'),
+        sourceFilename: `${startingSolid}-from-scratch.step`,
+        widthMm: input.widthMm,
+        heightMm: input.heightMm,
+        depthMm: input.depthMm,
+        parts: input.parts,
+        auditAction: 'design.scratch',
+        auditMetadata: { startingSolid },
+      });
+
+      return reply.status(201).send({
+        session: toCadSessionDto(created),
+        notice:
+          'From-scratch models start from a simple solid. Confirmed size, material, thickness and hardware become the CAD envelope and fabrication notes.',
       });
     },
   );

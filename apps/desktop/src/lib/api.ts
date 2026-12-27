@@ -10,6 +10,7 @@ import type {
   ConceptDto,
   ImageDesignProposalDto,
   BuildImageDesignInput,
+  CreateScratchDesignInput,
   ProposeImageDesignInput,
   DfmCheckInput,
   DfmReport,
@@ -214,6 +215,12 @@ export const imageDesignApi = {
     request<{ session: CadSessionDto; notice: string }>(
       'POST',
       `/v1/projects/${projectId}/image-designs/build`,
+      { token, body },
+    ),
+  scratch: (token: string, projectId: string, body: CreateScratchDesignInput) =>
+    request<{ session: CadSessionDto; notice: string }>(
+      'POST',
+      `/v1/projects/${projectId}/designs/scratch`,
       { token, body },
     ),
 };

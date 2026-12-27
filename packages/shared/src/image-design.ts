@@ -2,10 +2,18 @@ import { z } from 'zod';
 import { fabricationSpecSchema } from './fabrication';
 
 export const IMAGE_DESIGN_NOTICE =
-  'A photo or generated image does not determine exact geometry, hidden construction, or surveyed size. Studio proposes a starting CAD model from the visible pixels. Confirm real dimensions, materials, thickness and hardware before manufacturing use.';
+  'A photo or generated image does not determine exact geometry, hidden construction, or surveyed size. Studio proposes a starting CAD solid from the visible pixels. Confirm real dimensions, materials, thickness and hardware before manufacturing use. One image cannot reconstruct a complete 3D model.';
 
-export const imageDesignProductTypeSchema = z.enum(['flat_sign', 'dimensional_sign']);
+export const imageDesignProductTypeSchema = z.enum([
+  'flat_sign',
+  'dimensional_sign',
+  'flat_object',
+  'dimensional_object',
+]);
 export type ImageDesignProductType = z.infer<typeof imageDesignProductTypeSchema>;
+
+export const scratchStartingSolidSchema = z.enum(['blank_plate', 'blank_box']);
+export type ScratchStartingSolid = z.infer<typeof scratchStartingSolidSchema>;
 
 export const imageDesignAnalyzerSchema = z.literal('deterministic-local');
 export type ImageDesignAnalyzer = z.infer<typeof imageDesignAnalyzerSchema>;
@@ -107,6 +115,19 @@ export const buildImageDesignSchema = z
   .strict();
 export type BuildImageDesignInput = z.infer<typeof buildImageDesignSchema>;
 
+export const createScratchDesignSchema = z
+  .object({
+    startingSolid: scratchStartingSolidSchema,
+    name: z.string().trim().min(1).max(160).optional(),
+    widthMm: mm,
+    heightMm: mm,
+    depthMm: mm,
+    parts: z.array(confirmImageDesignPartSchema).min(1).max(4),
+    manufacturingConfirmed: z.literal(true),
+  })
+  .strict();
+export type CreateScratchDesignInput = z.infer<typeof createScratchDesignSchema>;
+
 export interface ImageDesignProposalDto {
   assetId: string;
   filename: string;
@@ -121,14 +142,44 @@ export interface ImageDesignProposalDto {
 
 export const SAMPLE_FOR_PRODUCT: Record<
   ImageDesignProductType,
-  'channel_sign_plate' | 'layered_lightbox'
+  'channel_sign_plate' | 'layered_lightbox' | 'blank_plate' | 'blank_box'
 > = {
   flat_sign: 'channel_sign_plate',
   dimensional_sign: 'layered_lightbox',
+  flat_object: 'blank_plate',
+  dimensional_object: 'blank_box',
 };
 
 export function sampleIdForProduct(productType: ImageDesignProductType) {
   return SAMPLE_FOR_PRODUCT[productType];
+}
+
+export function isSignProduct(productType: ImageDesignProductType) {
+  return productType === 'flat_sign' || productType === 'dimensional_sign';
+}
+
+export function isDimensionalProduct(productType: ImageDesignProductType) {
+  return productType === 'dimensional_sign' || productType === 'dimensional_object';
+}
+
+export function defaultDepthMmForProduct(productType: ImageDesignProductType) {
+  if (productType === 'dimensional_sign') return 65;
+  if (productType === 'dimensional_object') return 80;
+  if (productType === 'flat_object') return 8;
+  return 12;
+}
+
+export function productTypeLabel(productType: ImageDesignProductType) {
+  switch (productType) {
+    case 'flat_sign':
+      return 'Flat sign';
+    case 'dimensional_sign':
+      return 'Dimensional sign';
+    case 'flat_object':
+      return 'Flat object';
+    case 'dimensional_object':
+      return 'Dimensional object';
+  }
 }
 
 export function artworkPlacementFromRegion(

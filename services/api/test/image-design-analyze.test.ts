@@ -161,6 +161,35 @@ describe('pixel image design reading', () => {
     expect(result.inferred.artworkRegions.length).toBeGreaterThan(0);
   });
 
+  it('classifies a compact non-sign object as a flat object, not a sign', async () => {
+    const disc = await sharp({
+      create: { width: 220, height: 220, channels: 3, background: { r: 214, g: 168, b: 92 } },
+    })
+      .png()
+      .toBuffer();
+    const mark = await sharp({
+      create: { width: 70, height: 70, channels: 3, background: { r: 48, g: 36, b: 28 } },
+    })
+      .png()
+      .toBuffer();
+    const image = await sharp({
+      create: { width: 360, height: 360, channels: 3, background: { r: 236, g: 239, b: 242 } },
+    })
+      .composite([
+        { input: disc, left: 70, top: 70 },
+        { input: mark, left: 145, top: 145 },
+      ])
+      .png()
+      .toBuffer();
+    const result = await analyzeDesignImage(image, 'image/png', 'flat-sign.png');
+    expect(result.inferred.productType).toBe('flat_object');
+    expect(result.inferred.productTypeReason).not.toMatch(/filename/i);
+    expect(result.inferred.nestedFrame).toBe(false);
+    expect(result.inferred.assumedWidthMm).toBe(200);
+    expect(result.inferred.artworkRegions.length).toBeGreaterThan(0);
+    expect(result.notice).toMatch(/cannot reconstruct a complete 3D model/);
+  });
+
   it('composites transparent pixels onto a neutral background before reading colour', async () => {
     const image = await sharp({
       create: {

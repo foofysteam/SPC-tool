@@ -25,6 +25,16 @@ SAMPLE_CATALOG: list[dict[str, str]] = [
         "name": "L-Angle Wall Bracket (160x120x80 mm)",
         "description": "Architectural standoff mounting bracket with corner ribs and countersunk plate.",
     },
+    {
+        "id": "blank_plate",
+        "name": "Blank Plate (400x280x8 mm)",
+        "description": "Simple rectangular starting solid for a from-scratch or non-sign design. No sign holes or border.",
+    },
+    {
+        "id": "blank_box",
+        "name": "Blank Box (300x200x80 mm)",
+        "description": "Simple rectangular box starting solid for a dimensional from-scratch or non-sign design.",
+    },
 ]
 
 
@@ -101,6 +111,32 @@ def generate_sample_step(sample_id: str, output_path: Path) -> Path:
             )
         ]
         export_parts_to_step(parts, {"part:part_0": {"materialId": "brushed_ss_304"}}, output_path)
+        return output_path
+
+    if sample_id == "blank_plate":
+        plate = cq.Workplane("XZ").box(400, 280, 8)
+        parts = [
+            PartRecord(
+                part_id="part_0",
+                name="StartingPlate",
+                shape=plate.val().wrapped,
+                material_id="brushed_aluminum",
+            )
+        ]
+        export_parts_to_step(parts, {"part:part_0": {"materialId": "brushed_aluminum"}}, output_path)
+        return output_path
+
+    if sample_id == "blank_box":
+        box = cq.Workplane("XZ").box(300, 200, 80)
+        parts = [
+            PartRecord(
+                part_id="part_0",
+                name="StartingBox",
+                shape=box.val().wrapped,
+                material_id="powder_coat_black",
+            )
+        ]
+        export_parts_to_step(parts, {"part:part_0": {"materialId": "powder_coat_black"}}, output_path)
         return output_path
 
     raise ValueError(f"Unknown sample STEP id: {sample_id}")

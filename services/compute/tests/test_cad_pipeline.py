@@ -15,6 +15,23 @@ SAMPLE_SVG_LOGO = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 10
 </svg>"""
 
 
+def test_blank_starting_solids_are_simple_editable_boxes(tmp_path: Path) -> None:
+    plate = ingest_step(
+        generate_sample_step("blank_plate", tmp_path / "blank-plate.step"),
+        tmp_path / "blank-plate.glb",
+    )
+    box = ingest_step(
+        generate_sample_step("blank_box", tmp_path / "blank-box.step"),
+        tmp_path / "blank-box.glb",
+    )
+    assert plate["metadata"]["solidCount"] == 1
+    assert plate["metadata"]["bbox"]["size"] == [400.0, 8.0, 280.0]
+    assert plate["metadata"]["parts"][0]["name"] == "StartingPlate"
+    assert box["metadata"]["solidCount"] == 1
+    assert box["metadata"]["bbox"]["size"] == [300.0, 80.0, 200.0]
+    assert box["metadata"]["parts"][0]["name"] == "StartingBox"
+
+
 def test_ingest_sample_steps_and_glb_conversion(tmp_path: Path) -> None:
     step_path = generate_sample_step("layered_lightbox", tmp_path / "lightbox.step")
     glb_path = tmp_path / "lightbox.glb"
