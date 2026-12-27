@@ -526,7 +526,10 @@ export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filen
           ? 8
           : 12;
   const plateMaterial = nearestMaterial(faceMean, 'flat_sign');
-  const cabinetMaterial = nearestMaterial(ringMean, 'dimensional_sign');
+  const cabinetMaterial = nearestMaterial(
+    ringMean,
+    productType === 'dimensional_sign' ? 'dimensional_sign' : productType,
+  );
 
   const inferred: InferredImageDesign = inferredImageDesignSchema.parse({
     productType,

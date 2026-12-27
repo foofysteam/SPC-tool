@@ -471,6 +471,22 @@ describe('image to editable fabrication design', () => {
     expect(built.status).toBe(201);
     expect(built.json.session.name).toBe('Desk coaster blank');
     expect(built.json.session.sourceFilename).toBe('blank_plate-from-scratch.step');
+    expect(rebuildCalls.at(-1)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'scale',
+          mode: 'target_dims',
+          targetX: 320,
+          targetY: 6,
+          targetZ: 240,
+        }),
+        expect.objectContaining({
+          type: 'material_swap',
+          partId: 'part_0',
+          materialId: 'brushed_aluminum',
+        }),
+      ]),
+    );
     expect(built.json.session.ops.filter((op: CadOp) => op.type === 'part_spec')).toHaveLength(1);
   });
 
@@ -506,8 +522,10 @@ describe('image to editable fabrication design', () => {
     );
     expect(proposed.status).toBe(201);
     expect(proposed.json.proposal.inferred.productType).toBe('flat_object');
+    expect(proposed.json.proposal.inferred.artworkRegions.length).toBeGreaterThan(0);
     expect(proposed.json.proposal.notice).toMatch(/does not determine exact geometry/);
 
+    const rebuildCount = rebuildCalls.length;
     const built = await env.api(
       env.adminToken,
       'POST',
@@ -530,6 +548,11 @@ describe('image to editable fabrication design', () => {
     expect(built.status).toBe(201);
     expect(built.json.session.name).toMatch(/Flat object from generated-coaster/);
     expect(built.json.session.sourceFilename).toBe('flat-object-from-image.step');
+    const artworkOps = rebuildCalls
+      .slice(rebuildCount)
+      .flat()
+      .filter((op): op is Extract<CadOp, { type: 'artwork' }> => op.type === 'artwork');
+    expect(artworkOps.some((op) => op.source === 'svg' && op.mode === 'emboss')).toBe(true);
     expect(built.json.session.ops.filter((op: CadOp) => op.type === 'part_spec')).toHaveLength(1);
   });
 });

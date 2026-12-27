@@ -257,22 +257,36 @@ export function registerImageDesignRoutes(app: FastifyInstance, ctx: AppContext)
 
     let created: typeof cadSessions.$inferSelect | undefined;
     try {
-      [created] = await ctx.db
-        .insert(cadSessions)
-        .values({
-          id: sessionId,
-          projectId: input.project.id,
-          name: input.name,
-          sourceFilename: input.sourceFilename,
-          sourceSha256: ingested.sourceSha256,
-          sourceStepKey,
-          ...keys,
-          ops,
-          metadata: { ...metadata, appliedOpsCount: ops.length },
-          createdBy: input.userId,
-        })
-        .returning();
-      if (!created) throw new Error('Failed to insert CAD session');
+      created = await ctx.db.transaction(async (tx) => {
+        const [row] = await tx
+          .insert(cadSessions)
+          .values({
+            id: sessionId,
+            projectId: input.project.id,
+            name: input.name,
+            sourceFilename: input.sourceFilename,
+            sourceSha256: ingested.sourceSha256,
+            sourceStepKey,
+            ...keys,
+            ops,
+            metadata: { ...metadata, appliedOpsCount: ops.length },
+            createdBy: input.userId,
+          })
+          .returning();
+        if (!row) throw new Error('Failed to insert CAD session');
+        await audit(tx, {
+          actorId: input.userId,
+          action: input.auditAction,
+          targetType: 'cad_session',
+          targetId: row.id,
+          metadata: {
+            projectId: input.project.id,
+            manufacturingConfirmed: true,
+            ...input.auditMetadata,
+          },
+        });
+        return row;
+      });
     } catch (error) {
       await Promise.allSettled(
         [sourceStepKey, keys.currentStepKey, keys.currentGlbKey].map((key) =>
@@ -281,18 +295,6 @@ export function registerImageDesignRoutes(app: FastifyInstance, ctx: AppContext)
       );
       throw error;
     }
-
-    await audit(ctx.db, {
-      actorId: input.userId,
-      action: input.auditAction,
-      targetType: 'cad_session',
-      targetId: created.id,
-      metadata: {
-        projectId: input.project.id,
-        manufacturingConfirmed: true,
-        ...input.auditMetadata,
-      },
-    });
 
     return created;
   }

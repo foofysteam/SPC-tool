@@ -66,6 +66,13 @@ function confirmedParts(parts: PartDraft[]) {
   });
 }
 
+function confirmedPartPayload(parts: PartDraft[]) {
+  return confirmedParts(parts).map((part) => {
+    if (!part) throw new Error('Confirm hardware');
+    return part;
+  });
+}
+
 function draftsFromProposal(
   proposal: ImageDesignProposalDto,
   productType: ImageDesignProductType,
@@ -376,18 +383,7 @@ export function ImageDesignWorkspace({
           depthMm: Number(depthMm),
           artworkText: artworkText.trim() || undefined,
           manufacturingConfirmed: true,
-          parts: parts.map((part) => {
-            const screws = readScrews(part.screws);
-            if (!screws.success) throw new Error('Confirm hardware');
-            return {
-              materialId: part.materialId,
-              spec: {
-                stock: part.stock.trim(),
-                thicknessMm: Number(part.thicknessMm),
-                screws: screws.data,
-              },
-            };
-          }),
+          parts: confirmedPartPayload(parts),
         }),
       );
       setSession(created);
@@ -413,18 +409,7 @@ export function ImageDesignWorkspace({
           heightMm: Number(scratchHeightMm),
           depthMm: Number(scratchDepthMm),
           manufacturingConfirmed: true,
-          parts: scratchParts.map((part) => {
-            const screws = readScrews(part.screws);
-            if (!screws.success) throw new Error('Confirm hardware');
-            return {
-              materialId: part.materialId,
-              spec: {
-                stock: part.stock.trim(),
-                thicknessMm: Number(part.thicknessMm),
-                screws: screws.data,
-              },
-            };
-          }),
+          parts: confirmedPartPayload(scratchParts),
         }),
       );
       setSession(created);

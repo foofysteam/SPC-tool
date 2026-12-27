@@ -190,6 +190,38 @@ describe('pixel image design reading', () => {
     expect(result.notice).toMatch(/cannot reconstruct a complete 3D model/);
   });
 
+  it('suggests a body material from the object palette for a compact framed object', async () => {
+    const body = await sharp({
+      create: { width: 240, height: 240, channels: 3, background: { r: 200, g: 162, b: 88 } },
+    })
+      .png()
+      .toBuffer();
+    const face = await sharp({
+      create: { width: 160, height: 160, channels: 3, background: { r: 244, g: 247, b: 251 } },
+    })
+      .png()
+      .toBuffer();
+    const image = await sharp({
+      create: { width: 320, height: 320, channels: 3, background: { r: 236, g: 239, b: 242 } },
+    })
+      .composite([
+        { input: body, left: 40, top: 40 },
+        { input: face, left: 80, top: 80 },
+      ])
+      .png()
+      .toBuffer();
+    const result = await analyzeDesignImage(image, 'image/png', 'brass-box.png');
+    expect(result.inferred.productType).toBe('dimensional_object');
+    expect(result.inferred.nestedFrame).toBe(true);
+    expect(result.inferred.suggestedMaterials).toEqual([
+      expect.objectContaining({
+        role: 'body',
+        materialId: 'satin_brass',
+        stock: 'Brass sheet',
+      }),
+    ]);
+  });
+
   it('composites transparent pixels onto a neutral background before reading colour', async () => {
     const image = await sharp({
       create: {
