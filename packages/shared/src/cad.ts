@@ -145,7 +145,13 @@ export const cadRevisionPreconditionSchema = z.object({
 export type CadRevisionPrecondition = z.infer<typeof cadRevisionPreconditionSchema>;
 
 export const createSampleSessionSchema = z.object({
-  sampleId: z.enum(['channel_sign_plate', 'layered_lightbox', 'mounting_bracket']),
+  sampleId: z.enum([
+    'channel_sign_plate',
+    'layered_lightbox',
+    'mounting_bracket',
+    'blank_plate',
+    'blank_box',
+  ]),
   name: z.string().min(1).max(160).optional(),
 });
 

@@ -429,10 +429,22 @@ export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filen
     ringMean = innerMean;
   }
 
-  const productType: ImageDesignProductType = nestedFrame ? 'dimensional_sign' : 'flat_sign';
+  const signAspect = (sign.maxX - sign.minX + 1) / Math.max(1, sign.maxY - sign.minY + 1);
+  const elongated = signAspect >= 1.55 || signAspect <= 0.65;
+  const productType: ImageDesignProductType = nestedFrame
+    ? elongated
+      ? 'dimensional_sign'
+      : 'dimensional_object'
+    : elongated
+      ? 'flat_sign'
+      : 'flat_object';
   const productTypeReason = nestedFrame
-    ? 'The pixels show a contrasting outer frame around an inner face. Confirm whether this is a dimensional sign.'
-    : 'The pixels show one continuous sign face without a distinct cabinet frame. Confirm whether this is a flat sign.';
+    ? elongated
+      ? 'The pixels show a contrasting outer frame around an inner face. Confirm whether this is a dimensional sign.'
+      : 'The pixels show a framed or box-like object that is not a wide sign. Confirm the starting solid and real size. One image cannot reconstruct hidden construction.'
+    : elongated
+      ? 'The pixels show one continuous sign face without a distinct cabinet frame. Confirm whether this is a flat sign.'
+      : 'The pixels show a compact object rather than a wide sign face. Studio will start from a blank plate, not a traced 3D reconstruction.';
 
   const faceMean = nestedFrame
     ? innerMean
@@ -495,12 +507,29 @@ export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filen
     inspected.widthPx,
     inspected.heightPx,
   );
-  const assumedWidthMm = productType === 'dimensional_sign' ? 500 : 600;
+  const assumedWidthMm =
+    productType === 'dimensional_sign'
+      ? 500
+      : productType === 'flat_sign'
+        ? 600
+        : productType === 'dimensional_object'
+          ? 240
+          : 200;
   const aspect = signBoundsPx.height / signBoundsPx.width;
   const heightMm = Math.max(0.1, Math.min(25000, Math.round(assumedWidthMm * aspect * 10) / 10));
-  const depthMm = productType === 'dimensional_sign' ? 65 : 12;
+  const depthMm =
+    productType === 'dimensional_sign'
+      ? 65
+      : productType === 'dimensional_object'
+        ? 80
+        : productType === 'flat_object'
+          ? 8
+          : 12;
   const plateMaterial = nearestMaterial(faceMean, 'flat_sign');
-  const cabinetMaterial = nearestMaterial(ringMean, 'dimensional_sign');
+  const cabinetMaterial = nearestMaterial(
+    ringMean,
+    productType === 'dimensional_sign' ? 'dimensional_sign' : productType,
+  );
 
   const inferred: InferredImageDesign = inferredImageDesignSchema.parse({
     productType,
@@ -534,15 +563,22 @@ export async function analyzeDesignImage(bytes: Buffer, mimeType: string, _filen
           ]
         : [
             {
-              role: 'plate',
-              materialId: plateMaterial.materialId,
-              stock: plateMaterial.stock,
-              thicknessMm: plateMaterial.thicknessMm,
+              role: productType === 'dimensional_object' ? 'body' : 'plate',
+              materialId:
+                productType === 'dimensional_object'
+                  ? cabinetMaterial.materialId
+                  : plateMaterial.materialId,
+              stock:
+                productType === 'dimensional_object' ? cabinetMaterial.stock : plateMaterial.stock,
+              thicknessMm:
+                productType === 'dimensional_object'
+                  ? cabinetMaterial.thicknessMm
+                  : plateMaterial.thicknessMm,
             },
           ],
     suggestedHardware:
-      productType === 'dimensional_sign'
-        ? 'Cabinet fixings are not visible in a photo. Confirm screw size, count and length, or mark none.'
+      productType === 'dimensional_sign' || productType === 'dimensional_object'
+        ? 'Fixings are not visible in a photo. Confirm screw size, count and length, or mark none.'
         : 'Mounting hardware is not visible in a photo. Confirm screw size, count and length, or mark none.',
   });
 

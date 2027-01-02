@@ -3,6 +3,7 @@ import {
   IMAGE_DESIGN_NOTICE,
   artworkPlacementFromRegion,
   buildImageDesignSchema,
+  createScratchDesignSchema,
   imageDesignRegionSchema,
   sampleIdForProduct,
 } from './image-design';
@@ -11,7 +12,10 @@ describe('image design contract', () => {
   it('maps confirmed product types onto existing CAD samples', () => {
     expect(sampleIdForProduct('flat_sign')).toBe('channel_sign_plate');
     expect(sampleIdForProduct('dimensional_sign')).toBe('layered_lightbox');
+    expect(sampleIdForProduct('flat_object')).toBe('blank_plate');
+    expect(sampleIdForProduct('dimensional_object')).toBe('blank_box');
     expect(IMAGE_DESIGN_NOTICE).toMatch(/does not determine exact geometry/);
+    expect(IMAGE_DESIGN_NOTICE).toMatch(/cannot reconstruct a complete 3D model/);
   });
 
   it('rejects a build that skips manufacturing confirmation', () => {
@@ -43,6 +47,23 @@ describe('image design contract', () => {
     expect(placed.xMm).toBe(0);
     expect(placed.yMm).toBe(40);
     expect(placed.svgContent).toContain('<rect');
+  });
+
+  it('rejects a from-scratch build that skips manufacturing confirmation', () => {
+    const parsed = createScratchDesignSchema.safeParse({
+      startingSolid: 'blank_plate',
+      widthMm: 400,
+      heightMm: 280,
+      depthMm: 8,
+      manufacturingConfirmed: false,
+      parts: [
+        {
+          materialId: 'brushed_aluminum',
+          spec: { stock: 'Aluminum sheet', thicknessMm: 3, screws: { mode: 'none' } },
+        },
+      ],
+    });
+    expect(parsed.success).toBe(false);
   });
 
   it('rejects artwork regions that extend past the face', () => {

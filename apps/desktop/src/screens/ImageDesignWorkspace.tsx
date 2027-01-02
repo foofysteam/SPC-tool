@@ -2,12 +2,18 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   IMAGE_DESIGN_NOTICE,
   buildImageDesignSchema,
+  createScratchDesignSchema,
+  defaultDepthMmForProduct,
   hasPermission,
+  isDimensionalProduct,
+  isSignProduct,
+  productTypeLabel,
   type CadSessionDto,
   type ImageDesignProductType,
   type ImageDesignProposalDto,
   type MaterialProfileDto,
   type ProjectDto,
+  type ScratchStartingSolid,
 } from '@spc/shared';
 import { StudioFilePicker } from '../components/StudioFilePicker';
 import {
@@ -45,6 +51,28 @@ function base64(buffer: ArrayBuffer) {
   return btoa(binary);
 }
 
+function confirmedParts(parts: PartDraft[]) {
+  return parts.map((part) => {
+    const screws = readScrews(part.screws);
+    if (!screws.success || screws.data.mode === 'unspecified') return undefined;
+    return {
+      materialId: part.materialId,
+      spec: {
+        stock: part.stock.trim(),
+        thicknessMm: Number(part.thicknessMm),
+        screws: screws.data,
+      },
+    };
+  });
+}
+
+function confirmedPartPayload(parts: PartDraft[]) {
+  return confirmedParts(parts).map((part) => {
+    if (!part) throw new Error('Confirm hardware');
+    return part;
+  });
+}
+
 function draftsFromProposal(
   proposal: ImageDesignProposalDto,
   productType: ImageDesignProductType,
@@ -70,16 +98,106 @@ function draftsFromProposal(
       },
     ];
   }
-  const plate = inferred[0]!;
+  const body = inferred[0]!;
   return [
     {
-      role: 'Plate',
-      materialId: plate.materialId,
-      stock: plate.stock,
-      thicknessMm: String(plate.thicknessMm),
+      role: productType === 'dimensional_object' ? 'Body' : 'Plate',
+      materialId: body.materialId,
+      stock: body.stock,
+      thicknessMm: String(body.thicknessMm),
       screws: draftScrews(),
     },
   ];
+}
+
+function scratchDraft(startingSolid: ScratchStartingSolid): PartDraft[] {
+  if (startingSolid === 'blank_box') {
+    return [
+      {
+        role: 'Body',
+        materialId: 'powder_coat_black',
+        stock: 'Powder coated aluminum',
+        thicknessMm: '2',
+        screws: draftScrews(),
+      },
+    ];
+  }
+  return [
+    {
+      role: 'Plate',
+      materialId: 'brushed_aluminum',
+      stock: 'Aluminum sheet',
+      thicknessMm: '3',
+      screws: draftScrews(),
+    },
+  ];
+}
+
+function PartConfirmFields({
+  parts,
+  materials,
+  onChange,
+}: {
+  parts: PartDraft[];
+  materials: MaterialProfileDto[];
+  onChange: (next: PartDraft[]) => void;
+}) {
+  return (
+    <>
+      {parts.map((part, index) => (
+        <fieldset key={`${part.role}-${index}`} className="sc-part-confirm">
+          <legend>{part.role} · confirmed stock, finish and hardware</legend>
+          <label>
+            Finish
+            <select
+              value={part.materialId}
+              onChange={(e) => {
+                const materialId = e.target.value;
+                onChange(parts.map((item, i) => (i === index ? { ...item, materialId } : item)));
+              }}
+            >
+              {(materials.length
+                ? materials
+                : [{ id: part.materialId, name: part.materialId }]
+              ).map((material) => (
+                <option key={material.id} value={material.id}>
+                  {material.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Stock
+            <input
+              type="text"
+              maxLength={40}
+              value={part.stock}
+              onChange={(e) => {
+                const stock = e.target.value;
+                onChange(parts.map((item, i) => (i === index ? { ...item, stock } : item)));
+              }}
+            />
+          </label>
+          <GaugeField
+            gauges={
+              materials.find((material) => material.id === part.materialId)?.thicknessOptionsMm ??
+              []
+            }
+            value={part.thicknessMm}
+            onChange={(thicknessMm) => {
+              onChange(parts.map((item, i) => (i === index ? { ...item, thicknessMm } : item)));
+            }}
+          />
+          <ScrewFields
+            draft={part.screws}
+            onChange={(screws) => {
+              onChange(parts.map((item, i) => (i === index ? { ...item, screws } : item)));
+            }}
+          />
+        </fieldset>
+      ))}
+    </>
+  );
 }
 
 export function ImageDesignWorkspace({
@@ -107,6 +225,13 @@ export function ImageDesignWorkspace({
   const [busy, setBusy] = useState<string>();
   const [failure, setFailure] = useState<string>();
   const [session, setSession] = useState<CadSessionDto>();
+  const [startingSolid, setStartingSolid] = useState<ScratchStartingSolid>('blank_plate');
+  const [scratchName, setScratchName] = useState('');
+  const [scratchWidthMm, setScratchWidthMm] = useState('400');
+  const [scratchHeightMm, setScratchHeightMm] = useState('280');
+  const [scratchDepthMm, setScratchDepthMm] = useState('8');
+  const [scratchParts, setScratchParts] = useState<PartDraft[]>(() => scratchDraft('blank_plate'));
+  const [scratchConfirmed, setScratchConfirmed] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -133,18 +258,7 @@ export function ImageDesignWorkspace({
   const inferred = proposal?.inferred;
   const readyToBuild = useMemo(() => {
     if (!proposal || !confirmed) return false;
-    const parsedParts = parts.map((part) => {
-      const screws = readScrews(part.screws);
-      if (!screws.success || screws.data.mode === 'unspecified') return undefined;
-      return {
-        materialId: part.materialId,
-        spec: {
-          stock: part.stock.trim(),
-          thicknessMm: Number(part.thicknessMm),
-          screws: screws.data,
-        },
-      };
-    });
+    const parsedParts = confirmedParts(parts);
     if (parsedParts.some((part) => !part)) return false;
     return buildImageDesignSchema.safeParse({
       assetId: proposal.assetId,
@@ -157,6 +271,29 @@ export function ImageDesignWorkspace({
       parts: parsedParts,
     }).success;
   }, [proposal, confirmed, productType, widthMm, heightMm, depthMm, artworkText, parts]);
+
+  const readyToScratch = useMemo(() => {
+    if (!scratchConfirmed) return false;
+    const parsedParts = confirmedParts(scratchParts);
+    if (parsedParts.some((part) => !part)) return false;
+    return createScratchDesignSchema.safeParse({
+      startingSolid,
+      name: scratchName.trim() || undefined,
+      widthMm: Number(scratchWidthMm),
+      heightMm: Number(scratchHeightMm),
+      depthMm: Number(scratchDepthMm),
+      manufacturingConfirmed: true,
+      parts: parsedParts,
+    }).success;
+  }, [
+    scratchConfirmed,
+    scratchParts,
+    startingSolid,
+    scratchName,
+    scratchWidthMm,
+    scratchHeightMm,
+    scratchDepthMm,
+  ]);
 
   async function propose(file: File) {
     if (!canWrite || busy) return;
@@ -212,11 +349,24 @@ export function ImageDesignWorkspace({
     setDepthMm(
       next === proposal.inferred.productType
         ? String(proposal.inferred.depthMm)
-        : next === 'dimensional_sign'
-          ? '65'
-          : '12',
+        : String(defaultDepthMmForProduct(next)),
     );
     setConfirmed(false);
+  }
+
+  function changeStartingSolid(next: ScratchStartingSolid) {
+    setStartingSolid(next);
+    setScratchParts(scratchDraft(next));
+    if (next === 'blank_box') {
+      setScratchWidthMm('300');
+      setScratchHeightMm('200');
+      setScratchDepthMm('80');
+    } else {
+      setScratchWidthMm('400');
+      setScratchHeightMm('280');
+      setScratchDepthMm('8');
+    }
+    setScratchConfirmed(false);
   }
 
   async function build() {
@@ -233,18 +383,7 @@ export function ImageDesignWorkspace({
           depthMm: Number(depthMm),
           artworkText: artworkText.trim() || undefined,
           manufacturingConfirmed: true,
-          parts: parts.map((part) => {
-            const screws = readScrews(part.screws);
-            if (!screws.success) throw new Error('Confirm hardware');
-            return {
-              materialId: part.materialId,
-              spec: {
-                stock: part.stock.trim(),
-                thicknessMm: Number(part.thicknessMm),
-                screws: screws.data,
-              },
-            };
-          }),
+          parts: confirmedPartPayload(parts),
         }),
       );
       setSession(created);
@@ -257,23 +396,149 @@ export function ImageDesignWorkspace({
     }
   }
 
+  async function buildScratch() {
+    if (!readyToScratch || busy) return;
+    setFailure(undefined);
+    setBusy('Building an editable starting solid from confirmed manufacturing data…');
+    try {
+      const { session: created } = await authed((token) =>
+        imageDesignApi.scratch(token, project.id, {
+          startingSolid,
+          name: scratchName.trim() || undefined,
+          widthMm: Number(scratchWidthMm),
+          heightMm: Number(scratchHeightMm),
+          depthMm: Number(scratchDepthMm),
+          manufacturingConfirmed: true,
+          parts: confirmedPartPayload(scratchParts),
+        }),
+      );
+      setSession(created);
+    } catch (error) {
+      setFailure(
+        message(
+          error,
+          'Couldn’t build the starting solid. Confirmed values were not saved as CAD.',
+        ),
+      );
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
   if (!canWrite) {
     return (
       <div className="sc-state">
-        <strong>Image-to-design is a designer action</strong>
-        <p>Ask a designer to drop an image, confirm manufacturing data and prepare CAD.</p>
+        <strong>Design creation is a designer action</strong>
+        <p>Ask a designer to start a model, confirm manufacturing data and prepare CAD.</p>
       </div>
     );
   }
 
   return (
     <div className="sc-image-design">
-      <section className="studio-card sc-image-drop">
-        <h3>Drop a sign or product image</h3>
+      <section className="studio-card sc-scratch-start">
+        <h3>Start a design from scratch</h3>
         <p>
-          Use a generated concept or a shop photo. Studio reads the visible pixels on this server
-          and proposes a starting CAD model from the sign shape and artwork it can see. It does not
-          trace exact cut geometry from the picture.
+          Begin with a simple plate or box, not a sign template. Set the size, material, thickness
+          and hardware, then edit geometry and export fabrication files the same way as other CAD
+          sessions.
+        </p>
+        <div className="sc-confirm-grid">
+          <label>
+            Starting solid
+            <select
+              value={startingSolid}
+              onChange={(e) => changeStartingSolid(e.target.value as ScratchStartingSolid)}
+            >
+              <option value="blank_plate">Blank plate</option>
+              <option value="blank_box">Blank box</option>
+            </select>
+          </label>
+          <label>
+            Design name
+            <input
+              type="text"
+              maxLength={160}
+              value={scratchName}
+              placeholder="Optional"
+              onChange={(e) => {
+                setScratchName(e.target.value);
+                setScratchConfirmed(false);
+              }}
+            />
+          </label>
+          <label>
+            Scratch width (mm)
+            <input
+              type="number"
+              min="1"
+              max="25000"
+              value={scratchWidthMm}
+              onChange={(e) => {
+                setScratchWidthMm(e.target.value);
+                setScratchConfirmed(false);
+              }}
+            />
+          </label>
+          <label>
+            Scratch height (mm)
+            <input
+              type="number"
+              min="1"
+              max="25000"
+              value={scratchHeightMm}
+              onChange={(e) => {
+                setScratchHeightMm(e.target.value);
+                setScratchConfirmed(false);
+              }}
+            />
+          </label>
+          <label>
+            Scratch depth (mm)
+            <input
+              type="number"
+              min="1"
+              max="25000"
+              value={scratchDepthMm}
+              onChange={(e) => {
+                setScratchDepthMm(e.target.value);
+                setScratchConfirmed(false);
+              }}
+            />
+          </label>
+        </div>
+        <PartConfirmFields
+          parts={scratchParts}
+          materials={materials}
+          onChange={(next) => {
+            setScratchParts(next);
+            setScratchConfirmed(false);
+          }}
+        />
+        <label className="sc-confirm-check">
+          <input
+            type="checkbox"
+            checked={scratchConfirmed}
+            onChange={(e) => setScratchConfirmed(e.target.checked)}
+          />
+          I confirm these from-scratch dimensions, materials, thickness and hardware.
+        </label>
+        <button
+          type="button"
+          className="btn"
+          disabled={!readyToScratch || !!busy}
+          onClick={() => void buildScratch()}
+        >
+          Build from scratch
+        </button>
+      </section>
+
+      <section className="studio-card sc-image-drop">
+        <h3>Drop a design image</h3>
+        <p>
+          Use a generated concept or a shop photo of a sign or another object. Studio reads the
+          visible pixels on this server and proposes a starting CAD solid. It does not reconstruct
+          exact 3D geometry, hidden construction, or surveyed size from one picture.
         </p>
         <StudioFilePicker
           label="Choose image"
@@ -342,9 +607,7 @@ export function ImageDesignWorkspace({
                 <dl className="sc-inferred">
                   <div>
                     <dt>Inferred product</dt>
-                    <dd>
-                      {inferred.productType === 'flat_sign' ? 'Flat sign' : 'Dimensional sign'}
-                    </dd>
+                    <dd>{productTypeLabel(inferred.productType)}</dd>
                   </div>
                   <div>
                     <dt>Why</dt>
@@ -366,7 +629,8 @@ export function ImageDesignWorkspace({
                     <dt>Inferred shape</dt>
                     <dd>
                       {inferred.outline === 'rounded_rectangle' ? 'Rounded rectangle' : 'Rectangle'}
-                      {inferred.nestedFrame ? ' with a nested face frame' : ' face'}. Sign bounds{' '}
+                      {inferred.nestedFrame ? ' with a nested face frame' : ' face'}.{' '}
+                      {isSignProduct(inferred.productType) ? 'Sign' : 'Object'} bounds{' '}
                       {inferred.signBoundsPx.width} × {inferred.signBoundsPx.height} px. Not a
                       surveyed outline.
                     </dd>
@@ -382,6 +646,21 @@ export function ImageDesignWorkspace({
                   <div>
                     <dt>Hardware</dt>
                     <dd>{inferred.suggestedHardware}</dd>
+                  </div>
+                  <div>
+                    <dt>Conversion limit</dt>
+                    <dd>
+                      Studio starts from a{' '}
+                      {isDimensionalProduct(inferred.productType)
+                        ? inferred.productType === 'dimensional_sign'
+                          ? 'lightbox template'
+                          : 'blank box'
+                        : inferred.productType === 'flat_sign'
+                          ? 'plate template'
+                          : 'blank plate'}
+                      . Visible marks become editable starting features. This is not a full 3D
+                      reconstruction.
+                    </dd>
                   </div>
                 </dl>
               </div>
@@ -403,6 +682,8 @@ export function ImageDesignWorkspace({
                 >
                   <option value="flat_sign">Flat sign · plate template</option>
                   <option value="dimensional_sign">Dimensional sign · lightbox template</option>
+                  <option value="flat_object">Flat object · blank plate</option>
+                  <option value="dimensional_object">Dimensional object · blank box</option>
                 </select>
               </label>
               <label>
@@ -456,70 +737,14 @@ export function ImageDesignWorkspace({
               </label>
             </div>
 
-            {parts.map((part, index) => (
-              <fieldset key={part.role} className="sc-part-confirm">
-                <legend>{part.role} · confirmed stock, finish and hardware</legend>
-                <label>
-                  Finish
-                  <select
-                    value={part.materialId}
-                    onChange={(e) => {
-                      const materialId = e.target.value;
-                      setParts((current) =>
-                        current.map((item, i) => (i === index ? { ...item, materialId } : item)),
-                      );
-                      setConfirmed(false);
-                    }}
-                  >
-                    {(materials.length
-                      ? materials
-                      : [{ id: part.materialId, name: part.materialId }]
-                    ).map((material) => (
-                      <option key={material.id} value={material.id}>
-                        {material.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Stock
-                  <input
-                    type="text"
-                    maxLength={40}
-                    value={part.stock}
-                    onChange={(e) => {
-                      const stock = e.target.value;
-                      setParts((current) =>
-                        current.map((item, i) => (i === index ? { ...item, stock } : item)),
-                      );
-                      setConfirmed(false);
-                    }}
-                  />
-                </label>
-                <GaugeField
-                  gauges={
-                    materials.find((material) => material.id === part.materialId)
-                      ?.thicknessOptionsMm ?? []
-                  }
-                  value={part.thicknessMm}
-                  onChange={(thicknessMm) => {
-                    setParts((current) =>
-                      current.map((item, i) => (i === index ? { ...item, thicknessMm } : item)),
-                    );
-                    setConfirmed(false);
-                  }}
-                />
-                <ScrewFields
-                  draft={part.screws}
-                  onChange={(screws) => {
-                    setParts((current) =>
-                      current.map((item, i) => (i === index ? { ...item, screws } : item)),
-                    );
-                    setConfirmed(false);
-                  }}
-                />
-              </fieldset>
-            ))}
+            <PartConfirmFields
+              parts={parts}
+              materials={materials}
+              onChange={(next) => {
+                setParts(next);
+                setConfirmed(false);
+              }}
+            />
 
             <label className="sc-confirm-check">
               <input

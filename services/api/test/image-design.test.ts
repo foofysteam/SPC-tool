@@ -190,7 +190,11 @@ function fakeCompute(): ComputeClient {
       rebuildCalls.push(ops);
       const sampleId = sourceStep.toString('utf8').includes('layered_lightbox')
         ? 'layered_lightbox'
-        : 'channel_sign_plate';
+        : sourceStep.toString('utf8').includes('blank_box')
+          ? 'blank_box'
+          : sourceStep.toString('utf8').includes('blank_plate')
+            ? 'blank_plate'
+            : 'channel_sign_plate';
       const scale = ops.find((op) => op.type === 'scale');
       const metadata = applyOps(
         sampleId === 'layered_lightbox' ? lightboxMeta(ops) : plateMeta(ops),
@@ -422,5 +426,133 @@ describe('image to editable fabrication design', () => {
         ['part_1', 'frosted_opal_acrylic'],
       ]),
     );
+  });
+
+  it('builds a confirmed blank plate from scratch without an image', async () => {
+    const refused = await env.api(
+      env.adminToken,
+      'POST',
+      `/v1/projects/${projectId}/designs/scratch`,
+      {
+        startingSolid: 'blank_plate',
+        widthMm: 320,
+        heightMm: 240,
+        depthMm: 6,
+        manufacturingConfirmed: false,
+        parts: [
+          {
+            materialId: 'brushed_aluminum',
+            spec: { stock: 'Aluminum sheet', thicknessMm: 3, screws: { mode: 'none' } },
+          },
+        ],
+      },
+    );
+    expect(refused.status).toBe(400);
+
+    const built = await env.api(
+      env.adminToken,
+      'POST',
+      `/v1/projects/${projectId}/designs/scratch`,
+      {
+        startingSolid: 'blank_plate',
+        name: 'Desk coaster blank',
+        widthMm: 320,
+        heightMm: 240,
+        depthMm: 6,
+        manufacturingConfirmed: true,
+        parts: [
+          {
+            materialId: 'brushed_aluminum',
+            spec: { stock: 'Aluminum sheet', thicknessMm: 3, screws: { mode: 'none' } },
+          },
+        ],
+      },
+    );
+    expect(built.status).toBe(201);
+    expect(built.json.session.name).toBe('Desk coaster blank');
+    expect(built.json.session.sourceFilename).toBe('blank_plate-from-scratch.step');
+    expect(rebuildCalls.at(-1)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'scale',
+          mode: 'target_dims',
+          targetX: 320,
+          targetY: 6,
+          targetZ: 240,
+        }),
+        expect.objectContaining({
+          type: 'material_swap',
+          partId: 'part_0',
+          materialId: 'brushed_aluminum',
+        }),
+      ]),
+    );
+    expect(built.json.session.ops.filter((op: CadOp) => op.type === 'part_spec')).toHaveLength(1);
+  });
+
+  it('converts a compact non-sign image into an editable blank-plate model', async () => {
+    const disc = await sharp({
+      create: { width: 220, height: 220, channels: 3, background: { r: 214, g: 168, b: 92 } },
+    })
+      .png()
+      .toBuffer();
+    const mark = await sharp({
+      create: { width: 70, height: 70, channels: 3, background: { r: 48, g: 36, b: 28 } },
+    })
+      .png()
+      .toBuffer();
+    const image = await sharp({
+      create: { width: 360, height: 360, channels: 3, background: { r: 236, g: 239, b: 242 } },
+    })
+      .composite([
+        { input: disc, left: 70, top: 70 },
+        { input: mark, left: 145, top: 145 },
+      ])
+      .png()
+      .toBuffer();
+    const proposed = await env.api(
+      env.adminToken,
+      'POST',
+      `/v1/projects/${projectId}/image-designs/propose`,
+      {
+        filename: 'generated-coaster.png',
+        mimeType: 'image/png',
+        dataBase64: image.toString('base64'),
+      },
+    );
+    expect(proposed.status).toBe(201);
+    expect(proposed.json.proposal.inferred.productType).toBe('flat_object');
+    expect(proposed.json.proposal.inferred.artworkRegions.length).toBeGreaterThan(0);
+    expect(proposed.json.proposal.notice).toMatch(/does not determine exact geometry/);
+
+    const rebuildCount = rebuildCalls.length;
+    const built = await env.api(
+      env.adminToken,
+      'POST',
+      `/v1/projects/${projectId}/image-designs/build`,
+      {
+        assetId: proposed.json.proposal.assetId,
+        productType: 'flat_object',
+        widthMm: 180,
+        heightMm: 180,
+        depthMm: 6,
+        manufacturingConfirmed: true,
+        parts: [
+          {
+            materialId: 'brushed_aluminum',
+            spec: { stock: 'Aluminum sheet', thicknessMm: 3, screws: { mode: 'none' } },
+          },
+        ],
+      },
+    );
+    expect(built.status).toBe(201);
+    expect(built.json.session.name).toMatch(/Flat object from generated-coaster/);
+    expect(built.json.session.sourceFilename).toBe('flat-object-from-image.step');
+    const artworkOps = rebuildCalls
+      .slice(rebuildCount)
+      .flat()
+      .filter((op): op is Extract<CadOp, { type: 'artwork' }> => op.type === 'artwork');
+    expect(artworkOps.some((op) => op.source === 'svg' && op.mode === 'emboss')).toBe(true);
+    expect(built.json.session.ops.filter((op: CadOp) => op.type === 'part_spec')).toHaveLength(1);
   });
 });

@@ -4,7 +4,8 @@
 }
 .sc-image-drop,
 .sc-image-review,
-.sc-image-next {
+.sc-image-next,
+.sc-scratch-start {
   display: grid;
   gap: 10px;
 }

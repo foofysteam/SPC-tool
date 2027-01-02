@@ -26,7 +26,7 @@ const VIEWS: Array<{ id: View; label: string; caption: string; description: stri
     label: 'From image',
     caption: 'Image to fabrication',
     description:
-      'Drop a sign image, review the proposal, confirm manufacturing data, then edit and export.',
+      'Start from scratch or drop a design image, confirm manufacturing data, then edit and export.',
   },
   {
     id: 'concepts',
