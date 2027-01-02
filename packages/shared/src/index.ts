@@ -8,3 +8,4 @@ export * from './dfm';
 export * from './calibration';
 export * from './assets';
 export * from './cad';
+export * from './image-design';

@@ -63,11 +63,13 @@ function base64(buffer: ArrayBuffer) {
 export function CadStudio({
   project,
   view,
+  preferredSessionId,
   onOpenCad,
   onOpenOutputs,
 }: {
   project: ProjectDto;
   view: 'cad' | 'outputs';
+  preferredSessionId?: string;
   onOpenCad: () => void;
   onOpenOutputs: () => void;
 }) {
@@ -89,6 +91,7 @@ export function CadStudio({
   const [savedPart, setSavedPart] = useState<{ revision: string; id: string }>();
   const [attempt, setAttempt] = useState(0);
   const [catalogAttempt, setCatalogAttempt] = useState(0);
+  const appliedPreferredSessionId = useRef<string | undefined>(undefined);
   const active =
     sessions.value?.find((session) => session.id === selectedId) ?? sessions.value?.[0];
   const alive = useRef(false);
@@ -116,7 +119,20 @@ export function CadStudio({
     let mounted = true;
     authed((token) => cadApi.listSessions(token, project.id)).then(
       ({ sessions: items }) => {
-        if (mounted) setSessions({ value: items, loading: false });
+        if (!mounted) return;
+        setSessions({ value: items, loading: false });
+        if (
+          preferredSessionId &&
+          preferredSessionId !== appliedPreferredSessionId.current &&
+          items.some((session) => session.id === preferredSessionId)
+        ) {
+          appliedPreferredSessionId.current = preferredSessionId;
+          setSelectedId(preferredSessionId);
+          return;
+        }
+        setSelectedId((current) =>
+          current && items.some((session) => session.id === current) ? current : items[0]?.id,
+        );
       },
       (e: unknown) => {
         if (mounted) setSessions({ issue: message(e, 'Models couldn’t load.'), loading: false });
@@ -125,7 +141,7 @@ export function CadStudio({
     return () => {
       mounted = false;
     };
-  }, [authed, project.id, attempt]);
+  }, [authed, project.id, attempt, preferredSessionId]);
 
   useEffect(() => {
     if (!canWrite) return;

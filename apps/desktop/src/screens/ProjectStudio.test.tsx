@@ -11,6 +11,9 @@ vi.mock('./ConceptWorkspace', () => ({
   ),
 }));
 vi.mock('./CadStudio', () => ({ CadStudio: () => <p>CAD workspace</p> }));
+vi.mock('./ImageDesignWorkspace', () => ({
+  ImageDesignWorkspace: () => <p>Image design workspace</p>,
+}));
 vi.mock('../state/auth', () => {
   const state = {
     user: { name: 'Designer', role: 'designer' },
@@ -42,6 +45,8 @@ describe('project studio navigation', () => {
     render(<ProjectStudio />);
     fireEvent.click(await screen.findByRole('button', { name: /open atrium/i }));
     expect(await screen.findByText('Atrium references')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'From image' }));
+    expect(await screen.findByText('Image design workspace')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'CAD' }));
     expect(await screen.findByText('CAD workspace')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'All projects' }));

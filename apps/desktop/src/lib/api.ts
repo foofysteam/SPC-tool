@@ -8,6 +8,9 @@ import type {
   CadRevisionPrecondition,
   CadSessionDto,
   ConceptDto,
+  ImageDesignProposalDto,
+  BuildImageDesignInput,
+  ProposeImageDesignInput,
   DfmCheckInput,
   DfmReport,
   GenerateConceptRequest,
@@ -198,6 +201,21 @@ export const conceptsApi = {
       token,
       body: input,
     }),
+};
+
+export const imageDesignApi = {
+  propose: (token: string, projectId: string, body: ProposeImageDesignInput) =>
+    request<{ proposal: ImageDesignProposalDto }>(
+      'POST',
+      `/v1/projects/${projectId}/image-designs/propose`,
+      { token, body },
+    ),
+  build: (token: string, projectId: string, body: BuildImageDesignInput) =>
+    request<{ session: CadSessionDto; notice: string }>(
+      'POST',
+      `/v1/projects/${projectId}/image-designs/build`,
+      { token, body },
+    ),
 };
 
 export const cadApi = {
