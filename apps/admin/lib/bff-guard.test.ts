@@ -6,6 +6,8 @@ const h = (o: Record<string, string>) => ({ get: (k: string) => o[k.toLowerCase(
 describe('bff guard', () => {
   it('allows only admin/project/me paths', () => {
     expect(isAllowedPath('v1/admin/users')).toBe(true);
+    expect(isAllowedPath('v1/kb')).toBe(true);
+    expect(isAllowedPath('v1/kb/history')).toBe(true);
     expect(isAllowedPath('v1/me')).toBe(true);
     expect(isAllowedPath('v1/auth/login')).toBe(false);
     expect(isAllowedPath('v1/auth/change-password')).toBe(true);

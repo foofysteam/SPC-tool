@@ -1,11 +1,12 @@
 import { useEffect } from 'react';
 import { ChangePasswordScreen } from './screens/ChangePasswordScreen';
 import { LoginScreen } from './screens/LoginScreen';
-import { WorkspaceScreen } from './screens/WorkspaceScreen';
+import { ProjectStudio } from './screens/ProjectStudio';
 import { useAuth } from './state/auth';
 
 export function App() {
   const status = useAuth((s) => s.status);
+  const userId = useAuth((s) => s.user?.id);
   const bootstrap = useAuth((s) => s.bootstrap);
 
   useEffect(() => {
@@ -20,6 +21,6 @@ export function App() {
     case 'password-change':
       return <ChangePasswordScreen />;
     case 'signed-in':
-      return <WorkspaceScreen />;
+      return <ProjectStudio key={userId} />;
   }
 }

@@ -8,3 +8,7 @@ apps/desktop/src-tauri/gen
 apps/desktop/src-tauri/icons
 apps/admin/next-env.d.ts
 services/api/drizzle
+services/compute/.venv
+services/compute/.data
+**/__pycache__
+**/.pytest_cache

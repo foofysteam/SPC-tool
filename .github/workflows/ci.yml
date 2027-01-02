@@ -34,12 +34,16 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
-      - name: Verify the API migrates and boots against real Postgres
+      - name: Verify fresh and foundation-upgrade databases on Postgres
         working-directory: services/api
         env:
           DATABASE_URL: postgres://spc:spc@localhost:5432/spc
           NODE_ENV: test
-        run: pnpm exec tsx scripts/db-smoke.ts
+        run: |
+          pnpm exec tsx scripts/db-smoke.ts
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE spc_upgrade'
+          DATABASE_URL=postgres://spc:spc@localhost:5432/spc_upgrade \
+            pnpm exec tsx scripts/db-smoke.ts --from-foundation
 
   tauri-check:
     # Compiles the Rust shell (keychain commands). Needs the Linux WebKit toolchain.
@@ -59,3 +63,42 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @spc/desktop build
       - run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  compute:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blender and OpenCascade / Font system libraries
+        run: |
+          sudo apt-get update
+          # Distro Blender uses system Python; the CAD worker's pip NumPy is not visible to it.
+          sudo apt-get install -y blender python3-numpy fonts-dejavu-core libgl1 libglu1-mesa libxrender1 libxi6 libxkbcommon0 libegl1
+          blender --background --factory-startup --python-exit-code 1 --python-expr 'import numpy'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: services/compute/pyproject.toml
+      - name: Install Python compute dependencies
+        working-directory: services/compute
+        run: |
+          pip install -e ".[dev]"
+          python -m pip check
+          python -c "from importlib.util import find_spec; import pypdfium2, pdfplumber; assert not find_spec('pymupdf') and not find_spec('fitz')"
+      - name: Run PDF, CAD, 2D sheet, and Cycles render tests
+        working-directory: services/compute
+        run: pytest -v
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Verify Fastify with real PDF, CAD, and drawing compute
+        run: |
+          (cd services/compute && exec python -m spc_compute.server --port 8100) &
+          worker=$!
+          trap 'kill "$worker" 2>/dev/null || true' EXIT
+          curl --retry 20 --retry-delay 1 --retry-connrefused --fail --silent http://127.0.0.1:8100/health
+          SPC_CAD_TEST_WORKER_URL=http://127.0.0.1:8100 \
+            pnpm --filter @spc/api exec vitest run test/cad-compute-contract.test.ts test/assets-calibration-pdf.test.ts

@@ -1,0 +1,15 @@
+[[permission]]
+identifier = "allow-studio-shell"
+description = "Native file dialogs, revealing a saved export, and named UI preferences."
+commands.allow = [
+  "studio_pick_import_file",
+  "studio_save_bytes",
+  "studio_reveal_last_saved_file",
+  "studio_get_preferences",
+  "studio_set_preference",
+]
+
+[[permission]]
+identifier = "allow-studio-keychain"
+description = "Existing OS keychain access for Studio sign-in."
+commands.allow = ["keychain_get", "keychain_set", "keychain_delete"]

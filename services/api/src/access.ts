@@ -2,9 +2,12 @@ import { and, eq } from 'drizzle-orm';
 import { hasPermission } from '@spc/shared';
 import type { Db } from './db';
 import { projectMembers, projects } from './db/schema';
+import { notFound } from './errors';
 import type { UserRow } from './users';
 
-type ProjectRow = typeof projects.$inferSelect;
+export type ProjectRow = typeof projects.$inferSelect;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * Internal roles with `projects:read-all` see every project. Clients need an explicit
@@ -24,6 +27,19 @@ export async function canAccessProject(
     .where(and(eq(projectMembers.projectId, project.id), eq(projectMembers.userId, user.id)))
     .limit(1);
   return !!member;
+}
+
+export async function requireProjectAccess(
+  db: Db,
+  user: UserRow,
+  projectId: string,
+): Promise<ProjectRow> {
+  if (!UUID.test(projectId)) throw notFound('Project not found');
+  const [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1);
+  if (!project || !(await canAccessProject(db, user, project))) {
+    throw notFound('Project not found');
+  }
+  return project;
 }
 
 export async function listAccessibleProjects(db: Db, user: UserRow): Promise<ProjectRow[]> {

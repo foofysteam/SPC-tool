@@ -1,0 +1,1 @@
+ALTER TABLE "cad_exports" ADD COLUMN "drawing" jsonb;
